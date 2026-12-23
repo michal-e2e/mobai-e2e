@@ -450,14 +450,14 @@ function ciOf(env: Readonly<Record<string, string | undefined>>): Bundle['ci'] |
 }
 
 function gitOf(report: Report, env: Readonly<Record<string, string | undefined>>): Bundle['git'] | undefined {
-  const vcs = report.run.vcs;
-  const commit = vcs?.commit ?? env['GITHUB_SHA'] ?? '';
+  const git = report.run.git;
+  const commit = git?.commit ?? env['GITHUB_SHA'] ?? '';
   if (commit === '') return undefined;
   const ref = env['GITHUB_HEAD_REF'] ?? env['GITHUB_REF_NAME'] ?? '';
   const prMatch = /^refs\/pull\/(\d+)\//.exec(env['GITHUB_REF'] ?? '');
   return {
     commit,
-    branch: vcs?.branch ?? ref,
+    branch: git?.branch ?? ref,
     message: '',
     pr: prMatch?.[1] ?? '',
     repo: env['GITHUB_REPOSITORY'] ?? '',

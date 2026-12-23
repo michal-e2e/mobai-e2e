@@ -6,7 +6,7 @@ import type { Point } from './client.ts';
 /** A coordinate in screen points, or a share of the screen (`'50%'`). */
 export type Coordinate = number | `${number}%`;
 
-/** One point of a `device.drag` path. */
+/** One point of a `context.drag` path. */
 export interface DragPoint {
   readonly x: Coordinate;
   readonly y: Coordinate;

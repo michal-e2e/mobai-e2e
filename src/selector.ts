@@ -1,6 +1,6 @@
 /**
- * The platform selector `device.locator(selector)` and `LocatorExpression`'s
- * `selector` kind take: space-separated `key=value` terms, every one of
+ * The platform selector `screen.locator(selector)` takes, as a `custom`
+ * expression of type `selector`: space-separated `key=value` terms, every one of
  * which must match. Values with spaces or quotes are JSON-quoted.
  *
  *   id=login_button          the accessibility identifier or resource id

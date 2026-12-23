@@ -5,14 +5,15 @@
  * a device.
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import type { EngineFixtureContext, EngineHandle, Locator, OperationContext } from 'e2e/engine';
+import { EngineError, type EngineCall, type EngineEvent, type EngineRuntime, type EngineStepFactory, type Locator } from 'e2e/engine';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { HostSnapshot } from '../src/client.ts';
-import { createDeviceFixture, type Device, type DeviceExpectations } from '../src/device.ts';
-import { mobai, surfaceOf } from '../src/engine.ts';
+import type { MobaiContextMembers, MobaiExtension } from '../src/context.ts';
+import { mobai, type MobaiEngine } from '../src/engine.ts';
+import type { MobaiHandle } from '../src/handle.ts';
 
 interface Call {
   method: string;
@@ -24,6 +25,11 @@ const calls: Call[] = [];
 let screen: HostSnapshot;
 /** What the host answers a clear of app state: a simulator clears, an iPhone refuses with 501. */
 let clearStatus = 200;
+/** What the device records, or undefined for one that cannot. */
+let recording: 'mp4' | 'mjpeg' | undefined;
+let recorded = '';
+/** Whether the host leaves every request unanswered. */
+let hang = false;
 
 function route(method: string, url: string, body: unknown): { status: number; json: unknown } {
   const { pathname } = new URL(url);
@@ -35,7 +41,13 @@ function route(method: string, url: string, body: unknown): { status: number; js
   if (pathname.endsWith('/e2e/snapshot')) return { status: 200, json: screen };
   if (pathname.endsWith('/e2e/clear-app-state')) return { status: clearStatus, json: clearStatus === 200 ? { success: true } : { error: 'clearing app state is not supported on this device' } };
   if (pathname.endsWith('/screenshot')) return { status: 200, json: { data: '', format: 'png' } };
-  if (pathname.endsWith('/e2e/recording/start')) return { status: 501, json: { error: 'this device cannot be recorded' } };
+  if (pathname.endsWith('/e2e/recording/start')) {
+    if (recording === undefined) return { status: 501, json: { error: 'this device cannot be recorded' } };
+    recorded = `${(body as { outBase: string }).outBase}.${recording}`;
+    writeFileSync(recorded, 'frames');
+    return { status: 200, json: {} };
+  }
+  if (pathname.endsWith('/e2e/recording/stop')) return { status: 200, json: { parts: [{ path: recorded, format: recording }] } };
   if (pathname.endsWith('/e2e/select-wheel')) {
     const { value } = body as { value: string };
     if (value === 'nope') return { status: 422, json: { error: "the picker has no such value: Picker wheel has no row 'nope'; it reads '1 min'" } };
@@ -95,76 +107,131 @@ const okScreen = (focused: boolean): HostSnapshot => ({
   },
 });
 
-function operation(origin: 'test' | 'agent' = 'test'): OperationContext {
-  return { signal: new AbortController().signal, timeoutMs: 5000, runId: 'run', attemptId: 'attempt', origin };
+function operation(origin: 'test' | 'agent' = 'test'): EngineCall {
+  return { signal: new AbortController().signal, timeoutMs: 5000, origin };
 }
 
-let engine: EngineHandle;
-let artifactsDir: string;
+const app = { bundleId: 'com.example.app' };
+/** How far and how fast e2e asks a swipe to go by default. */
+const swipe = { distance: 0.65, durationMs: 800 };
+let runtime: EngineRuntime<MobaiExtension>;
+let engine: MobaiHandle;
+let projectRoot: string;
 
 beforeAll(async () => {
   vi.stubGlobal('fetch', async (url: string | URL, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    if (hang) {
+      return new Promise<Response>((_, reject) => {
+        const stop = () => reject(init!.signal!.reason);
+        if (init!.signal!.aborted) stop();
+        else init!.signal!.addEventListener('abort', stop);
+      });
+    }
     const answer = route(method, String(url), body);
     return new Response(JSON.stringify(answer.json), { status: answer.status, headers: { 'content-type': 'application/json' } });
   });
-  artifactsDir = mkdtempSync(path.join(tmpdir(), 'mobai-e2e-'));
-  engine = mobai({ platform: 'ios', transition: 0, settle: false });
-  await start(engine);
+  projectRoot = mkdtempSync(path.join(tmpdir(), 'mobai-e2e-'));
+  runtime = await start(mobai({ platform: 'ios', app, transition: 0, settle: false }));
 });
 
 afterAll(() => {
   vi.unstubAllGlobals();
-  rmSync(artifactsDir, { recursive: true, force: true });
+  rmSync(projectRoot, { recursive: true, force: true });
 });
 
 beforeEach(async () => {
-  calls.length = 0;
   clearStatus = 200;
+  recording = undefined;
+  hang = false;
   screen = okScreen(false);
-  await engine.endAttempt!({ signal: new AbortController().signal, timeoutMs: 1000 });
-  await startAttempt(engine);
+  await engine?.dispose({ signal: new AbortController().signal });
+  engine = await open(runtime);
+  await engine.openApp!(undefined, operation());
+  calls.length = 0;
 });
 
-/** Prepares and initialises an engine for the pinned app on worker slot 0. */
-async function start(handle: EngineHandle): Promise<void> {
-  const env = {};
-  const prepared = await handle.prepare!({ runId: 'run', targetName: 'phone', projectRoot: artifactsDir, app: { bundleId: 'com.example.app' }, slots: 1, env, signal: new AbortController().signal, headed: false, log: () => undefined });
-  await handle.init!({ runId: 'run', targetName: 'phone', projectRoot: artifactsDir, app: { bundleId: 'com.example.app' }, env: { ...env, ...(prepared?.env ?? {}) }, headed: false, workerSlot: 0, signal: new AbortController().signal, log: () => undefined });
+/** Provisions one device and starts a worker's runtime on it, as the runner does. */
+async function start(definition: MobaiEngine): Promise<EngineRuntime<MobaiExtension>> {
+  const signal = new AbortController().signal;
+  const onEvent = () => undefined;
+  const provisioned = await definition.provision!({ runId: 'run', targetName: 'phone', projectRoot, headed: false, demand: 1, signal, onEvent });
+  // The binding crosses to the worker's process as JSON.
+  const resource = JSON.parse(JSON.stringify(provisioned.resources![0]));
+  return definition.start!({ projectRoot, headed: false, signal, onEvent, resource }) as Promise<EngineRuntime<MobaiExtension>>;
 }
 
-async function startAttempt(handle: EngineHandle): Promise<void> {
-  await handle.startAttempt!({
-    attemptId: 'attempt',
-    artifactsDir,
-    resolveSecret: async () => '',
-    signal: new AbortController().signal,
-    appLog: () => undefined,
-    navigation: () => undefined,
-    environment: () => undefined,
-  });
+function open(on: EngineRuntime<MobaiExtension>, onEvent: (event: EngineEvent) => void = () => undefined): Promise<MobaiHandle> {
+  return on.launch({ signal: new AbortController().signal, traced: true, onEvent });
 }
 
 describe('mobai engine', () => {
-  it('declares its capabilities and prepared the device pool', () => {
-    expect(engine.name).toBe('mobai');
-    expect(engine.platform).toBe('ios');
-    expect(engine.capabilities.has('observation')).toBe(true);
-    expect(engine.capabilities.has('actions')).toBe(true);
-    expect(engine.capabilities.has('location')).toBe(true);
-    expect(engine.capabilities.has('pointer')).toBe(true);
-    expect(engine.capabilities.has('keyboard')).toBe(true);
-    expect(engine.capabilities.has('device')).toBe(true);
-    expect(engine.actions).toContain('scrollIntoView');
-    expect(engine.actions).toContain('dragTo');
-    expect(engine.actions).not.toContain('hover');
-    expect(surfaceOf(engine)?.deviceId()).toBe('SIM-1');
+  it('declares what a device can do, and which one it is', async () => {
+    expect(engine.actions!.kinds).toContain('scrollIntoView');
+    expect(engine.actions!.kinds).toContain('dragTo');
+    expect(engine.actions!.kinds).not.toContain('hover');
+    // The reporter finds a failed test's device by `deviceId`.
+    expect(await engine.info!(operation())).toEqual({ platform: 'ios', device: 'iPhone 17', deviceId: 'SIM-1', os: '27.0', virtual: 'true' });
+  });
+
+  it('names the app for recordings, the same in every checkout', () => {
+    expect(mobai({ platform: 'ios', app }).appIdentity({ projectRoot })).toBe('com.example.app');
+    const build = mobai({ platform: 'ios', app: { appPath: path.join(projectRoot, 'build/App.app') } });
+    expect(build.appIdentity({ projectRoot })).toBe(mobai({ platform: 'ios', app: { appPath: 'build/App.app' } }).appIdentity({ projectRoot: '/elsewhere' }));
+  });
+
+  it('takes the app in the factory and refuses one it cannot drive', () => {
+    expect(() => mobai({ platform: 'ios' } as never)).toThrow(/needs the app under test/);
+    expect(() => mobai({ platform: 'ios', app: {} })).toThrow(/app.bundleId or app.appPath/);
+    expect(() => mobai({ platform: 'ios', app: { url: 'https://example.com' } as never })).toThrow(/installed app/);
+  });
+
+  it('reads and acts on no screen until the test opens the app', async () => {
+    await engine.dispose({ signal: new AbortController().signal });
+    engine = await open(runtime);
+    calls.length = 0;
+    const closed = { code: 'INVALID_STATE', retryable: false };
+    await expect(engine.observe!({}, operation())).rejects.toMatchObject(closed);
+    await expect(engine.locate!({ kind: 'custom', type: 'selector', value: 'id=email' }, operation())).rejects.toMatchObject(closed);
+    await expect(engine.keyboard!.type({ text: 'a' }, operation())).rejects.toMatchObject(closed);
+    await expect(engine.artifacts!.screenshot({}, operation())).rejects.toMatchObject(closed);
+    expect(calls).toEqual([]);
+  });
+
+  it('launches fresh first, brings a running app forward, and relaunches on restart', async () => {
+    const names = () => calls.splice(0).map((c) => path.basename(c.path));
+    await engine.openApp!(undefined, operation());
+    expect(names()).toEqual(['launch-app']);
+    await engine.openApp!({ restart: true }, operation());
+    expect(names()).toEqual(['kill-app', 'launch-app']);
+    await expect(engine.openApp!({ launchArguments: ['-a'] }, operation())).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    await engine.closeApp!(operation());
+    await expect(engine.observe!({}, operation())).rejects.toMatchObject({ code: 'INVALID_STATE' });
+    calls.length = 0;
+    await engine.openApp!({ launchArguments: ['-a'] }, operation());
+    expect(calls.at(-1)?.body).toEqual({ bundleId: 'com.example.app', arguments: ['-a'], noWait: true });
+  });
+
+  it('opens a link in the app, launched fresh when the test has not opened it', async () => {
+    await engine.dispose({ signal: new AbortController().signal });
+    engine = await open(runtime);
+    calls.length = 0;
+    await engine.navigate!({ url: 'example://orders/42' }, operation());
+    expect(calls.map((c) => path.basename(c.path))).toEqual(['kill-app', 'launch-app', 'open-url']);
+    expect(calls.at(-1)?.body).toEqual({ url: 'example://orders/42' });
+    expect(() => engine.navigate!({ url: '/orders' }, operation())).toThrow(/whole link/);
+    expect(() => engine.navigate!({ url: 'javascript:alert(1)' }, operation())).toThrow(/refuses/);
+    expect(() => engine.navigate!({ url: 'example://orders/42' }, operation('agent'))).toThrow(/http\(s\) links only/);
+  });
+
+  it('gives one device to one client at a time', async () => {
+    await expect(open(runtime)).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
   });
 
   it('observes one root with a stable id and the app as its location', async () => {
-    const first = await engine.observe!(operation());
-    const second = await engine.observe!(operation());
+    const first = await engine.observe!({}, operation());
+    const second = await engine.observe!({}, operation());
     expect(first.root.ref.id).toBe('root');
     expect(second.root.ref.id).toBe('root');
     expect(first.viewport).toEqual({ width: 400, height: 800 });
@@ -185,7 +252,8 @@ describe('mobai engine', () => {
     const [field] = await engine.locate!({ kind: 'query', query: { kind: 'testId', value: { kind: 'string', value: 'email', exact: true } } }, operation());
     await engine.perform!(field!.ref, { kind: 'fill', value: 'me@example.com', sensitive: false }, operation());
     const after = calls.slice(calls.findIndex((c) => c.path.endsWith('/e2e/snapshot')) + 1).map((c) => path.basename(c.path));
-    expect(after).toEqual(['tap', 'clear-text', 'type']);
+    // The app has just opened, so the engine reads the field once more before the tap.
+    expect(after).toEqual(['snapshot', 'tap', 'clear-text', 'type']);
     expect(calls.find((c) => c.path.endsWith('/type'))?.body).toEqual({ text: 'me@example.com' });
   });
 
@@ -204,13 +272,18 @@ describe('mobai engine', () => {
     expect(calls.find((c) => c.path.endsWith('/tap'))?.body).toEqual({ x: 355, y: 320, holdDuration: 50 });
   });
 
-  it('scrolls the screen on a root swipe with the DSL drag that stops, twice', async () => {
-    await engine.observe!(operation());
-    await engine.perform!({ id: 'root', revision: '' }, { kind: 'swipe', direction: 'down' }, operation());
+  it('scrolls the screen by the distance asked, with drags that stop', async () => {
+    await engine.observe!({}, operation());
+    await engine.perform!({ id: 'root', revision: '' }, { kind: 'swipe', direction: 'down', ...swipe }, operation());
     const drags = calls.filter((c) => c.path.endsWith('/drag')).map((c) => c.body as { fromY: number; toY: number; duration: number; holdDuration: number });
-    expect(drags).toHaveLength(2);
-    expect(drags[0]!.fromY).toBeGreaterThan(drags[0]!.toY);
-    expect(drags[0]).toMatchObject({ duration: 200, holdDuration: 50 });
+    expect(drags).toHaveLength(1);
+    expect(drags[0]!.fromY - drags[0]!.toY).toBe(0.65 * 800);
+    expect(drags[0]).toMatchObject({ duration: 800, holdDuration: 50 });
+    calls.length = 0;
+    await engine.perform!({ id: 'root', revision: '' }, { kind: 'swipe', direction: 'down', distance: 1, durationMs: 800 }, operation());
+    const long = calls.map((c) => c.body as { fromY: number; toY: number });
+    expect(long.map((d) => d.fromY - d.toY)).toEqual([400, 400]);
+    await expect(engine.perform!({ id: 'root', revision: '' }, { kind: 'swipe', direction: 'down', ...swipe }, { ...operation(), timeoutMs: 100 })).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT' });
     expect(calls.some((c) => c.path.endsWith('/swipe'))).toBe(false);
   });
 
@@ -229,49 +302,58 @@ describe('mobai engine', () => {
   });
 
   it('types into the focused field and presses Enter as a newline on iOS', async () => {
-    await engine.keyboard!.type('hi', { replace: true }, operation());
+    await engine.keyboard!.type({ text: 'hi', replace: true }, operation());
     expect(calls.map((c) => path.basename(c.path))).toEqual(['clear-text', 'type']);
     calls.length = 0;
-    await engine.keyboard!.press('Enter', operation());
+    await engine.keyboard!.press({ key: 'Enter' }, operation());
     expect(calls.find((c) => c.path.endsWith('/type'))?.body).toEqual({ text: '\n' });
-    await expect(engine.keyboard!.press('Control+a', operation())).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
+    await expect(engine.keyboard!.press({ key: 'a', modifiers: ['Control'] }, operation())).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
   });
 
   it('hands the launchEnvironment option to every fresh launch of the pinned app', async () => {
-    const withEnvironment = mobai({ platform: 'ios', transition: 0, settle: false, launchEnvironment: { FEATUREFLAGS_ENABLED: 'UIKit/UIPreferences' } });
-    await start(withEnvironment);
-    await startAttempt(withEnvironment);
+    const definition = mobai({ platform: 'ios', app, transition: 0, settle: false, launchEnvironment: { FEATUREFLAGS_ENABLED: 'UIKit/UIPreferences' } });
+    const handle = await open(await start(definition));
     calls.length = 0;
-    await withEnvironment.session!.restart!(operation());
+    await handle.openApp!(undefined, operation());
     expect(calls.find((c) => c.path.endsWith('/launch-app'))?.body).toEqual({ bundleId: 'com.example.app', environment: { FEATUREFLAGS_ENABLED: 'UIKit/UIPreferences' }, noWait: true });
-    await withEnvironment.endAttempt!({ signal: new AbortController().signal, timeoutMs: 1000 });
+    await handle.dispose({ signal: new AbortController().signal });
   });
 
   it('refuses launchEnvironment on Android', () => {
-    expect(() => mobai({ platform: 'android', launchEnvironment: { KEY: 'value' } })).toThrow(/iOS only/);
-    expect(() => mobai({ platform: 'ios', launchEnvironment: { KEY: 1 as unknown as string } })).toThrow(/map variable names to strings/);
+    expect(() => mobai({ platform: 'android', app, launchEnvironment: { KEY: 'value' } })).toThrow(/iOS only/);
+    expect(() => mobai({ platform: 'ios', app, launchEnvironment: { KEY: 1 as unknown as string } })).toThrow(/map variable names to strings/);
   });
 
-  it('relaunches the pinned app on restart', async () => {
-    await engine.session!.restart!(operation());
-    expect(calls.map((c) => path.basename(c.path))).toEqual(['kill-app', 'launch-app']);
-    expect(calls[1]?.body).toEqual({ bundleId: 'com.example.app', noWait: true });
-  });
-
-  it('clears an iOS simulator app in place, without reinstalling it', async () => {
-    await engine.session!.reset!(operation());
-    expect(calls.map((c) => path.basename(c.path))).toEqual(['clear-app-state', 'kill-app', 'launch-app']);
+  it('clears an iOS simulator app in place, without reinstalling it, and leaves it closed', async () => {
+    await engine.reset!(operation());
+    expect(calls.map((c) => path.basename(c.path))).toEqual(['clear-app-state']);
+    await expect(engine.observe!({}, operation())).rejects.toMatchObject({ code: 'INVALID_STATE' });
     expect(calls[0]?.body).toEqual({ bundleId: 'com.example.app' });
   });
 
   it('says an iPhone needs the build to clear an app when the host cannot', async () => {
     clearStatus = 501;
-    await expect(engine.session!.reset!(operation())).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY', message: expect.stringMatching(/appPath/) });
+    await expect(engine.reset!(operation())).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY', message: expect.stringMatching(/appPath/) });
     expect(calls.some((c) => c.method === 'DELETE' || c.path.endsWith('/install-app'))).toBe(false);
   });
 
+  it('tells a step out of time from a cancelled one', async () => {
+    hang = true;
+    const within = (signal: AbortSignal): EngineCall => ({ ...operation(), signal });
+    /** How the runner ends a step whose time is up. */
+    const outOfTime = (): AbortSignal => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new EngineError('OPERATION_TIMEOUT', 'the step ran out of time', { retryable: false })), 10);
+      return controller.signal;
+    };
+    await expect(engine.observe!({}, within(outOfTime()))).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT' });
+    await expect(engine.back!(within(outOfTime()))).rejects.toMatchObject({ code: 'OPERATION_TIMEOUT' });
+    await expect(engine.performAt!({ x: 1, y: 1 }, { kind: 'tap' }, within(outOfTime()))).rejects.toMatchObject({ code: 'ACTION_MAY_HAVE_COMMITTED', cause: { code: 'OPERATION_TIMEOUT' } });
+    await expect(engine.observe!({}, within(AbortSignal.abort()))).rejects.toMatchObject({ code: 'CANCELLED' });
+  });
+
   it('acts at bare points', async () => {
-    await engine.observe!(operation());
+    await engine.observe!({}, operation());
     await engine.performAt!({ x: 10, y: 20 }, { kind: 'swipeTo', target: { x: 10, y: 300 } }, operation());
     expect(calls.find((c) => c.path.endsWith('/swipe'))?.body).toMatchObject({ fromX: 10, fromY: 20, toX: 10, toY: 300 });
     await expect(engine.performAt!({ x: 10, y: 20 }, { kind: 'hover' }, operation())).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
@@ -282,8 +364,27 @@ describe('mobai engine', () => {
     expect(await engine.artifacts!.stopVideo!(operation())).toEqual([]);
   });
 
+  it('hands over an mp4 recording and leaves out what e2e cannot keep', async () => {
+    const notices: EngineEvent[] = [];
+    await engine.dispose({ signal: new AbortController().signal });
+    engine = await open(runtime, (event) => notices.push(event));
+    recording = 'mp4';
+    await engine.artifacts!.startVideo!(operation());
+    const [video] = await engine.artifacts!.stopVideo!(operation());
+    const { data } = video as { data: Blob };
+    expect([data.type, await data.text()]).toEqual(['video/mp4', 'frames']);
+    recording = 'mjpeg';
+    await engine.artifacts!.startVideo!(operation());
+    expect(await engine.artifacts!.stopVideo!(operation())).toEqual([]);
+    expect(notices).toEqual([{ type: 'notice', message: expect.stringMatching(/iPhone 17 recorded mjpeg/) }]);
+    const { outBase } = calls.find((c) => c.path.endsWith('/recording/start'))!.body as { outBase: string };
+    expect(existsSync(`${outBase}.mp4`)).toBe(true);
+    await engine.dispose({ signal: new AbortController().signal });
+    expect(existsSync(`${outBase}.mp4`)).toBe(false);
+  });
+
   it('turns a picker wheel to the row named by text', async () => {
-    const [wheel] = await engine.locate!({ kind: 'selector', selector: 'type=XCUIElementTypePickerWheel' }, operation());
+    const [wheel] = await engine.locate!({ kind: 'custom', type: 'selector', value: 'type=XCUIElementTypePickerWheel' }, operation());
     expect(wheel).toBeDefined();
     await engine.perform!(wheel!.ref, { kind: 'selectOption', value: '5' }, operation());
     const call = calls.find((c) => c.path.endsWith('/e2e/select-wheel'));
@@ -293,8 +394,8 @@ describe('mobai engine', () => {
     await expect(engine.perform!(wheel!.ref, { kind: 'selectOption', value: { index: 2 } }, operation())).rejects.toMatchObject({ code: 'UNSUPPORTED_CAPABILITY' });
   });
 
-  it('rotates, restyles, and handles alerts through the device fixture', async () => {
-    const { device } = fixture();
+  it('rotates, restyles, and handles alerts through the context', async () => {
+    const device = members();
     await device.setOrientation('landscape-left');
     expect(calls.find((c) => c.path.endsWith('/e2e/orientation'))?.body).toEqual({ orientation: 'landscape-left' });
     await device.setAppearance('dark');
@@ -314,7 +415,7 @@ describe('mobai engine', () => {
   });
 
   it('opens an app with this launch\'s arguments and environment', async () => {
-    const { device } = fixture();
+    const device = members();
     await device.openApp('com.example.app', { relaunch: true, launchArguments: ['-UIAnimationDragCoefficient', '0.1'], launchEnvironment: { FEATUREFLAGS_ENABLED: 'UIKit/UIPreferences' } });
     expect(calls.find((c) => c.path.endsWith('/launch-app'))?.body).toEqual({
       bundleId: 'com.example.app',
@@ -325,7 +426,7 @@ describe('mobai engine', () => {
   });
 
   it('drags along a path, each leg at its own speed', async () => {
-    const { device } = fixture();
+    const device = members();
     await device.drag([
       { x: '50%', y: '80%', holdMs: 400 },
       { x: 200, y: 320, durationMs: 600 },
@@ -346,7 +447,7 @@ describe('mobai engine', () => {
   });
 
   it('pinches and two-finger taps at the centre, a point, or a locator', async () => {
-    const { device } = fixture();
+    const device = members();
     await device.pinch(2);
     expect(calls.find((c) => c.path.endsWith('/pinch'))?.body).toEqual({ x: 200, y: 400, scale: 2 });
     const map = { boundingBox: async () => ({ x: 0, y: 100, width: 400, height: 300 }) } as unknown as Locator;
@@ -358,7 +459,7 @@ describe('mobai engine', () => {
   });
 
   it('collects a list: the largest scrollable, its row texts once each', async () => {
-    const { device } = fixture();
+    const device = members();
     screen = listScreen();
     const texts = await device.collectList();
     expect(calls.find((c) => c.path.endsWith('/collect-list'))?.body).toEqual({ listIndex: 2, direction: 'down' });
@@ -371,7 +472,7 @@ describe('mobai engine', () => {
   });
 
   it("asks Siri and returns its answer; lists the device's apps", async () => {
-    const { device } = fixture();
+    const device = members();
     await expect(device.siri('What time is it')).resolves.toBe('It is 10:30.');
     expect(calls.find((c) => c.path.endsWith('/dsl/execute'))?.body).toEqual({ version: '0.2', steps: [{ action: 'siri', prompt: 'What time is it' }] });
     await expect(device.siri('fail')).rejects.toMatchObject({ code: 'ENGINE_FAILURE', message: 'siri: activate siri timed out' });
@@ -379,32 +480,18 @@ describe('mobai engine', () => {
   });
 
   it('expects the screen to change after an action', async () => {
-    const { device, expectations } = fixture();
-    await expectations().toChangeScreen(async () => {
+    const device = members();
+    await device.expectScreenChange(async () => {
       screen = okScreen(true);
     });
-    await expect(expectations().toChangeScreen(async () => undefined, { timeout: 50 })).rejects.toMatchObject({ code: 'ASSERTION_FAILED' });
-    expect(device).toBeDefined();
+    await expect(device.expectScreenChange(async () => undefined, { timeout: 50 })).rejects.toMatchObject({ code: 'ASSERTION_FAILED' });
   });
 });
 
-/** The device fixture over the engine's surface, with the harness's recording left out. */
-function fixture(): { device: Device; expectations: () => DeviceExpectations } {
-  let factory: (() => DeviceExpectations) | undefined;
-  const context = {
-    targetName: 'phone',
-    signal: new AbortController().signal,
-    timeouts: { test: 30_000, action: 5_000, assertion: 1_000 },
-    fixture: <T extends object>(_name: string, value: T) => value,
-    expectable: <T extends object>(target: T, make: () => DeviceExpectations) => {
-      factory = make;
-      return target;
-    },
-    locator: () => undefined,
-    operation,
-  } as unknown as EngineFixtureContext;
-  const device = createDeviceFixture(surfaceOf(engine)!, context);
-  return { device, expectations: () => factory!() };
+/** What the handle adds to `context`, with the harness's recording left out. */
+function members(): MobaiContextMembers {
+  const step: EngineStepFactory = (_options, run) => (...args) => run(operation(), ...args);
+  return engine.extend!(step, {} as never).context;
 }
 
 /** A settings-style screen: a full-screen list with chrome and a scroll bar, and a small strip list at the bottom. */

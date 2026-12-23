@@ -1,12 +1,12 @@
 /**
  * A host with "Require device claim" on answers the first device call with
- * CLAIM_REQUIRED: prepare claims the device, repeats the call, sends the
- * lease on every later request for the device, and finish releases it.
+ * CLAIM_REQUIRED: provision claims the device, repeats the call, sends the
+ * lease on every later request for the device, and its dispose releases it.
  */
 
-import type { EngineFinishInfo, EngineInitInfo, EnginePrepareInfo } from 'e2e/engine';
+import type { EngineProvisionOptions } from 'e2e/engine';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mobai, surfaceOf } from '../src/engine.ts';
+import { mobai } from '../src/engine.ts';
 
 interface Call {
   method: string;
@@ -51,54 +51,47 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const prepareInfo = {
-  runId: 'run-9',
-  targetName: 'ios',
-  projectRoot: '/work/numbra',
-  app: { bundleId: 'com.example.numbra' },
-  slots: 1,
-  env: {},
-  signal: new AbortController().signal,
-  headed: false,
-  log: () => undefined,
-} as EnginePrepareInfo;
+const app = { bundleId: 'com.example.numbra' };
+const signal = new AbortController().signal;
+const run: EngineProvisionOptions = { runId: 'run-9', targetName: 'ios', projectRoot: '/work/numbra', demand: 1, headed: false, signal, onEvent: () => undefined };
 
 describe('device claims', () => {
-  it('claims the device when the host asks, drives it with the lease, and releases it at finish', async () => {
-    const engine = mobai({ platform: 'ios', autoStart: false });
-    const prepared = await engine.prepare!(prepareInfo);
+  it('claims the device when the host asks, drives it with the lease, and releases it when the run ends', async () => {
+    const engine = mobai({ platform: 'ios', app, autoStart: false });
+    const prepared = await engine.provision!(run);
 
     const device = calls.filter((c) => c.path.startsWith('/api/v1/devices/'));
     expect(device.map((c) => c.path.replace(`/api/v1/devices/${DEVICE}/`, '').replace('/api/v1/devices/', ''))).toEqual(['bridge/start', 'claim', 'bridge/start', 'launch-app']);
     expect(device[1]?.body).toEqual({ device: DEVICE, holder: 'e2e (numbra)', clientId: `e2e:/work/numbra:${DEVICE}` });
     expect(device.map((c) => c.lease)).toEqual([null, null, TOKEN, TOKEN]);
 
-    // A worker gets the lease through the bindings in the environment.
-    const env = { ...prepared?.env };
-    const worker = mobai({ platform: 'ios', autoStart: false });
-    await worker.init!({ ...prepareInfo, env, workerSlot: 0 } as unknown as EngineInitInfo);
+    // A worker gets the lease with its device, from the process that provisioned it.
+    const worker = mobai({ platform: 'ios', app, autoStart: false });
+    const resource = JSON.parse(JSON.stringify(prepared.resources![0]));
+    const runtime = await worker.start!({ projectRoot: '/work/numbra', headed: false, signal, onEvent: () => undefined, resource });
+    const handle = await runtime.launch({ signal });
     calls = [];
-    await surfaceOf(worker)!.hostSnapshot(new AbortController().signal).catch(() => undefined);
-    expect(calls.find((c) => c.path.endsWith('/e2e/snapshot'))?.lease).toBe(TOKEN);
+    await handle.openApp!(undefined, { signal, timeoutMs: 1000, origin: 'test' });
+    expect(calls.map((c) => c.lease)).toEqual([TOKEN, TOKEN]);
 
     calls = [];
-    await engine.finish!({ ...prepareInfo, env: {} } as unknown as EngineFinishInfo);
+    await prepared.dispose!({ signal });
     expect(calls.map((c) => [c.path, c.body])).toEqual([['/api/v1/devices/release', { leaseToken: TOKEN }]]);
   });
 
   it('names the holder when the device is already claimed by someone else', async () => {
     holder = 'Dzmitryi';
-    const engine = mobai({ platform: 'ios', autoStart: false });
-    await expect(engine.prepare!(prepareInfo)).rejects.toThrow(/bridge on iPhone did not start: claim device: device is in use by Dzmitryi/);
+    const engine = mobai({ platform: 'ios', app, autoStart: false });
+    await expect(engine.provision!(run)).rejects.toThrow(/bridge on iPhone did not start: claim device: device is in use by Dzmitryi/);
   });
 
   it('never claims on a host that does not require it', async () => {
     requireClaim = false;
-    const engine = mobai({ platform: 'ios', autoStart: false });
-    await engine.prepare!(prepareInfo);
+    const engine = mobai({ platform: 'ios', app, autoStart: false });
+    const prepared = await engine.provision!(run);
     expect(calls.some((c) => c.path === '/api/v1/devices/claim')).toBe(false);
     calls = [];
-    await engine.finish!({ ...prepareInfo, env: {} } as unknown as EngineFinishInfo);
+    await prepared.dispose!({ signal });
     expect(calls).toEqual([]);
   });
 });

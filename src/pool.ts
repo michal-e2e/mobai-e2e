@@ -1,19 +1,17 @@
 /**
- * The devices one target drives: one MobAI device per worker slot. `prepare`
- * binds a device to every slot the run will use, starts its bridge once per
- * run, and hands the bindings to the workers through the run's environment;
- * `init` resumes its slot's device from there.
+ * The devices one target drives: one MobAI device per worker. `provision`
+ * binds a device to every worker the run will use and starts its bridge once
+ * per run; the runner hands each worker its binding.
  */
 
-import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { ConfigurationError, EngineError, type EnginePrepareInfo, type EnginePrepareResult } from 'e2e/engine';
+import { ConfigurationError, EngineError, type EngineProvisionOptions } from 'e2e/engine';
+import type { MobaiAppOptions } from './app.ts';
 import { isClaimRequired, isDeviceLimit, type HostClient, type HostDevice } from './client.ts';
 import { message } from './errors.ts';
-import { resolveApiKey } from './host.ts';
 import type { CloudDevice, MobaiOptions, MobaiPlatform } from './options.ts';
 
-/** What one worker slot drives. */
+/** What one worker drives, as JSON: it crosses to the worker's process. */
 export interface SlotBinding {
   readonly id: string;
   readonly name: string;
@@ -25,37 +23,11 @@ export interface SlotBinding {
   readonly lease?: string | undefined;
 }
 
-const MAX_BINDINGS_ENV_BYTES = 16 * 1024;
-
-export function bindingsVariable(targetName: string): string {
-  const readable = targetName.replace(/[^A-Za-z0-9]/g, '_').toUpperCase();
-  const digest = createHash('sha256').update(targetName).digest('hex').slice(0, 8).toUpperCase();
-  return `MOBAI_E2E_POOL_${readable}_${digest}`;
-}
-
-export function encodeBindings(bindings: readonly SlotBinding[]): string {
-  const encoded = JSON.stringify(bindings);
-  if (Buffer.byteLength(encoded) > MAX_BINDINGS_ENV_BYTES) {
-    throw new EngineError('ENGINE_FAILURE', `the device bindings take more than ${MAX_BINDINGS_ENV_BYTES} bytes`, { retryable: false });
-  }
-  return encoded;
-}
-
-export function decodeBindings(raw: string | undefined): readonly SlotBinding[] | undefined {
-  if (raw === undefined) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.every(isBinding)) return parsed as SlotBinding[];
-  } catch {
-    // Not ours.
-  }
-  return undefined;
-}
-
-function isBinding(value: unknown): value is SlotBinding {
-  if (typeof value !== 'object' || value === null) return false;
-  const { id, name, platform } = value as Record<string, unknown>;
-  return typeof id === 'string' && typeof name === 'string' && (platform === 'ios' || platform === 'android');
+/** What `provision` is told, with the app and the environment it reads. */
+export interface PoolRequest extends Omit<EngineProvisionOptions, 'onEvent'> {
+  readonly app: MobaiAppOptions;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly log: (line: string) => void;
 }
 
 function toBinding(device: HostDevice): SlotBinding {
@@ -108,25 +80,25 @@ function cloudDevices(cloud: MobaiOptions['cloud']): readonly CloudDevice[] | un
   return list;
 }
 
-/** The farm app for an entry: its own, else the target's build when a farm can install it. */
-function cloudApp(entry: CloudDevice, info: EnginePrepareInfo): string | undefined {
+/** The farm app for an entry: its own, else the app's build when a farm can install it. */
+function cloudApp(entry: CloudDevice, info: PoolRequest): string | undefined {
   if (entry.app !== undefined) return /^(bs:\/\/|storage:|arn:)/.test(entry.app) ? entry.app : path.resolve(info.projectRoot, entry.app);
   const build = info.app.appPath;
   if (build === undefined || !/\.(ipa|apk)$/i.test(build)) return undefined;
   return path.resolve(info.projectRoot, build);
 }
 
+function heldByRun(device: HostDevice): EngineError {
+  return new EngineError('UNSUPPORTED_CAPABILITY', `${device.name} (${device.id}) already runs another target of this run; name another device, or run the targets one at a time with --target`, { retryable: false });
+}
+
 export class DevicePool {
-  private readonly bound = new Map<string, readonly SlotBinding[]>();
   /** Lease tokens taken in this process, by device id. */
   private readonly leases = new Map<string, string>();
   private readonly configured: readonly string[] | undefined;
   private readonly cloud: readonly CloudDevice[] | undefined;
 
-  constructor(
-    private readonly options: MobaiOptions,
-    private readonly client: () => HostClient,
-  ) {
+  constructor(private readonly options: MobaiOptions) {
     const { device } = options;
     this.cloud = cloudDevices(options.cloud);
     if (this.cloud !== undefined && device !== undefined) {
@@ -146,32 +118,15 @@ export class DevicePool {
     }
   }
 
-  /** Workers the engine serves per target: the configured pool's size, or unknown until `prepare`. */
-  get size(): number | undefined {
-    return this.cloud?.length ?? this.configured?.length;
-  }
-
-  /** Whether `prepare` opens farm sessions that `finish` must end. */
+  /** Whether `provision` opens farm sessions that its `dispose` must end. */
   get usesCloud(): boolean {
     return this.cloud !== undefined;
   }
 
-  /** What slot `slot` of `targetName` drives: bound in this process, else from the environment. */
-  binding(targetName: string, slot: number, env: Readonly<Record<string, string | undefined>>): SlotBinding {
-    const bindings = this.bound.get(targetName) ?? decodeBindings(env[bindingsVariable(targetName)]);
-    if (bindings === undefined) {
-      throw new EngineError('ENGINE_FAILURE', `no device was bound for target "${targetName}"; prepare did not run`, { retryable: false });
-    }
-    const binding = bindings[slot];
-    if (binding === undefined) {
-      throw new EngineError('ENGINE_FAILURE', `worker slot ${slot} is outside a device pool of ${bindings.length}`, { retryable: false });
-    }
-    return binding;
-  }
-
-  async prepare(info: EnginePrepareInfo): Promise<EnginePrepareResult> {
-    if (info.slots === 0) return {};
-    const client = this.client();
+  /** Binds up to `demand` devices no other target of the run holds, and starts their bridges. */
+  async provision(client: HostClient, info: PoolRequest): Promise<readonly SlotBinding[]> {
+    if (info.demand === 0) return [];
+    const taken = new Set(info.reservedResources);
     const devices = await client.devices(info.signal);
     const { platform } = this.options;
     const pinned = info.env['MOBAI_E2E_DEVICE']?.trim();
@@ -181,11 +136,14 @@ export class DevicePool {
       if (device === undefined) {
         throw new EngineError('ENGINE_FAILURE', `MOBAI_E2E_DEVICE names "${pinned}", which is not a connected ${platform} device on ${client.baseUrl}`, { retryable: false });
       }
+      if (taken.has(device.id)) throw heldByRun(device);
       chosen.push(device);
     } else if (this.cloud !== undefined) {
       chosen.push(...(await this.openCloud(client, info)));
     } else if (this.configured !== undefined) {
-      for (const wanted of this.configured.slice(0, info.slots)) {
+      let held: HostDevice | undefined;
+      for (const wanted of this.configured) {
+        if (chosen.length === info.demand) break;
         const device = pick(devices, wanted, platform);
         if (device === undefined) {
           const known = devices.filter((d) => d.platform === platform).map((d) => `${d.name} (${d.id})`);
@@ -195,11 +153,13 @@ export class DevicePool {
             { retryable: false },
           );
         }
-        chosen.push(device);
+        if (taken.has(device.id)) held = device;
+        else chosen.push(device);
       }
+      if (chosen.length === 0 && held !== undefined) throw heldByRun(held);
     } else {
-      const free = devices.filter((d) => available(d, platform));
-      chosen.push(...free.slice(0, info.slots));
+      const free = devices.filter((d) => available(d, platform) && !taken.has(d.id));
+      chosen.push(...free.slice(0, info.demand));
       if (chosen.length === 0) {
         throw new EngineError(
           'ENGINE_FAILURE',
@@ -239,8 +199,7 @@ export class DevicePool {
         }
       }
     }
-    this.bound.set(info.targetName, bindings);
-    return { workers: bindings.length, env: { [bindingsVariable(info.targetName)]: encodeBindings(bindings) } };
+    return bindings;
   }
 
   /**
@@ -249,7 +208,7 @@ export class DevicePool {
    * start repeated. One stable client id per project and device, so a run
    * that died hands its lease to the next run instead of locking it out.
    */
-  private async startBridge(client: HostClient, binding: SlotBinding, info: EnginePrepareInfo): Promise<void> {
+  private async startBridge(client: HostClient, binding: SlotBinding, info: PoolRequest): Promise<void> {
     try {
       await client.startBridge(binding.id, info.signal);
     } catch (cause) {
@@ -262,9 +221,9 @@ export class DevicePool {
     }
   }
 
-  /** Releases the leases `prepare` took for `targetName`; the host drops a lease it never hears about again anyway. */
-  async release(client: HostClient, targetName: string, signal?: AbortSignal): Promise<void> {
-    for (const binding of this.bound.get(targetName) ?? []) {
+  /** Releases the leases `provision` took; the host drops a lease it never hears about again anyway. */
+  async release(client: HostClient, bindings: readonly SlotBinding[], signal?: AbortSignal): Promise<void> {
+    for (const binding of bindings) {
       if (binding.lease === undefined) continue;
       this.leases.delete(binding.id);
       await client.releaseDevice(binding.lease, signal);
@@ -275,10 +234,10 @@ export class DevicePool {
    * Opens one farm session per slot. One that fails ends the ones already
    * open, so a broken run never leaves a billed device behind.
    */
-  private async openCloud(client: HostClient, info: EnginePrepareInfo): Promise<HostDevice[]> {
+  private async openCloud(client: HostClient, info: PoolRequest): Promise<HostDevice[]> {
     const { platform } = this.options;
     const opened: HostDevice[] = [];
-    for (const entry of this.cloud!.slice(0, info.slots)) {
+    for (const entry of this.cloud!.slice(0, info.demand)) {
       const app = cloudApp(entry, info);
       info.log(`opening ${entry.device} (${entry.os}) on ${entry.provider}${app === undefined ? '' : ` with ${path.basename(app)}`}; this can take a few minutes`);
       try {

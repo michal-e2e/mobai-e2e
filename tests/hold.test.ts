@@ -116,7 +116,7 @@ describe('hold on failure, configured on the engine', () => {
   const finished = (report: Report): FinishedRun => ({ report, projectRoot: '/nowhere', artifactsRoot: '/nowhere' }) as unknown as FinishedRun;
 
   it("holds the failed test's device and says where to find it, before the upload is considered", async () => {
-    mobai({ platform: 'ios', holdOnFailure: '10m', apiKey: 'mobai_engine' });
+    mobai({ platform: 'ios', app: { bundleId: 'com.example.app' }, holdOnFailure: '10m', apiKey: 'mobai_engine' });
     const rows = await mobaiReporter({ hostUrl: host, apiKey: '' }).onRunFinished!(finished(failingReport()), new AbortController().signal);
     expect(holds).toEqual([{ device: 'SIM-1', body: { seconds: 600, details: expect.objectContaining({ test: 'opens app' }), apiKey: 'mobai_engine' } }]);
     const lines = (rows ?? []) as { label: string; text: string }[];
@@ -126,7 +126,7 @@ describe('hold on failure, configured on the engine', () => {
   });
 
   it('touches nothing on a passed run', async () => {
-    mobai({ platform: 'ios', holdOnFailure: 600 });
+    mobai({ platform: 'ios', app: { bundleId: 'com.example.app' }, holdOnFailure: 600 });
     const rows = (await mobaiReporter({ hostUrl: host, apiKey: '' }).onRunFinished!(finished(passingReport()), new AbortController().signal)) as unknown as { label: string }[];
     expect(holds).toEqual([]);
     expect(rows.some((row) => row.label === 'MobAI hold')).toBe(false);
@@ -139,11 +139,11 @@ describe('hold on failure, configured on the engine', () => {
   });
 
   it('rejects a malformed hold when the config is loaded', () => {
-    expect(() => mobai({ platform: 'ios', holdOnFailure: 'soon' })).toThrow(/holdOnFailure/);
+    expect(() => mobai({ platform: 'ios', app: { bundleId: 'com.example.app' }, holdOnFailure: 'soon' })).toThrow(/holdOnFailure/);
   });
 
   it('says why a requested hold failed', async () => {
-    mobai({ platform: 'ios', holdOnFailure: '5m' });
+    mobai({ platform: 'ios', app: { bundleId: 'com.example.app' }, holdOnFailure: '5m' });
     const rows = (await mobaiReporter({ hostUrl: 'http://127.0.0.1:9', apiKey: '' }).onRunFinished!(finished(failingReport()), new AbortController().signal)) as { label: string; text: string }[];
     expect(rows[0]?.label).toBe('MobAI hold');
     expect(rows[0]?.text).toMatch(/^MobAI host at .* is unreachable/);
@@ -160,7 +160,7 @@ describe('hold on failure, configured on the engine', () => {
     });
     await new Promise<void>((resolve) => refusing.listen(0, '127.0.0.1', resolve));
     try {
-      mobai({ platform: 'ios', holdOnFailure: '5m' });
+      mobai({ platform: 'ios', app: { bundleId: 'com.example.app' }, holdOnFailure: '5m' });
       const url = `http://127.0.0.1:${(refusing.address() as AddressInfo).port}`;
       const rows = (await mobaiReporter({ hostUrl: url, apiKey: '' }).onRunFinished!(finished(failingReport()), new AbortController().signal)) as { label: string; text: string }[];
       expect(rows[0]).toEqual({ label: 'MobAI hold', text: refusal });

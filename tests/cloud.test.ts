@@ -1,10 +1,10 @@
 /**
- * `cloud`: prepare asks the host for one farm session per slot, binds the
- * devices it returns, and finish ends the run's sessions.
+ * `cloud`: provision asks the host for one farm session per slot, binds the
+ * devices it returns, and its dispose ends the run's sessions.
  */
 
 import path from 'node:path';
-import type { EngineFinishInfo, EnginePrepareInfo } from 'e2e/engine';
+import type { EngineProvisionOptions } from 'e2e/engine';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mobai } from '../src/engine.ts';
 
@@ -41,43 +41,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function prepareInfo(slots: number): EnginePrepareInfo {
-  return {
-    runId: 'run-7',
-    targetName: 'farm',
-    projectRoot: '/project',
-    app: { bundleId: 'com.example.app', appPath: 'build/App.ipa' },
-    slots,
-    env: {},
-    signal: new AbortController().signal,
-    headed: false,
-    log: () => undefined,
-  } as EnginePrepareInfo;
+const app = { bundleId: 'com.example.app', appPath: 'build/App.ipa' };
+const signal = new AbortController().signal;
+
+function run(demand: number): EngineProvisionOptions {
+  return { runId: 'run-7', targetName: 'farm', projectRoot: '/project', demand, headed: false, signal, onEvent: () => undefined };
 }
 
-const finishInfo = { runId: 'run-7', env: {}, signal: new AbortController().signal, log: () => undefined } as unknown as EngineFinishInfo;
-
 describe('cloud', () => {
-  it('opens one session per slot with the target build, and ends them at finish', async () => {
+  it('opens one session per slot with the target build, and ends them when the run does', async () => {
     const engine = mobai({
       platform: 'ios',
+      app,
       autoStart: false,
       cloud: [
         { provider: 'browserstack', device: 'iPhone 15', os: '17' },
         { provider: 'browserstack', device: 'iPhone 14', os: '16', app: 'bs://abc', options: { k: 'v' } },
       ],
     });
-    expect(engine.workers).toBe(2);
-    const prepared = await engine.prepare!(prepareInfo(2));
+    const prepared = await engine.provision!(run(2));
     const starts = calls.filter((c) => c.path === '/api/v1/e2e/cloud/start').map((c) => c.body);
     expect(starts).toEqual([
       { runId: 'run-7', provider: 'browserstack', device: 'iPhone 15', os: '17', platform: 'ios', app: path.resolve('/project', 'build/App.ipa') },
       { runId: 'run-7', provider: 'browserstack', device: 'iPhone 14', os: '16', platform: 'ios', app: 'bs://abc', options: { k: 'v' } },
     ]);
-    expect(Object.values(prepared?.env ?? {})[0]).toContain('browserstack:iPhone_15:17');
+    expect(prepared.resources!.map((binding) => binding.id)).toEqual(['browserstack:iPhone_15:17', 'browserstack:iPhone_14:16']);
+    expect(prepared.reservedResources).toEqual(['browserstack:iPhone_15:17', 'browserstack:iPhone_14:16']);
 
     calls = [];
-    await engine.finish!(finishInfo);
+    await prepared.dispose!({ signal });
     expect(calls.filter((c) => c.path === '/api/v1/e2e/cloud/end').map((c) => c.body)).toEqual([{ runId: 'run-7' }]);
   });
 
@@ -85,21 +77,22 @@ describe('cloud', () => {
     failStart = true;
     const engine = mobai({
       platform: 'ios',
+      app,
       autoStart: false,
       cloud: [
         { provider: 'browserstack', device: 'iPhone 15', os: '17' },
         { provider: 'browserstack', device: 'Pixel 8', os: '14' },
       ],
     });
-    await expect(engine.prepare!(prepareInfo(2))).rejects.toThrow(/Pixel 8 on browserstack did not start/);
+    await expect(engine.provision!(run(2))).rejects.toThrow(/Pixel 8 on browserstack did not start/);
     expect(calls.some((c) => c.path === '/api/v1/e2e/cloud/end')).toBe(true);
   });
 
   it('refuses cloud with device, and malformed entries', () => {
-    expect(() => mobai({ platform: 'ios', device: 'x', cloud: { provider: 'browserstack', device: 'iPhone 15', os: '17' } })).toThrow(/not both/);
-    expect(() => mobai({ platform: 'ios', cloud: [] })).toThrow(/empty pool/);
+    expect(() => mobai({ platform: 'ios', app, device: 'x', cloud: { provider: 'browserstack', device: 'iPhone 15', os: '17' } })).toThrow(/not both/);
+    expect(() => mobai({ platform: 'ios', app, cloud: [] })).toThrow(/empty pool/);
     // @ts-expect-error an unknown provider
-    expect(() => mobai({ platform: 'ios', cloud: { provider: 'nope', device: 'a', os: '1' } })).toThrow(/needs a provider/);
-    expect(() => mobai({ platform: 'ios', cloud: { provider: 'saucelabs', device: 'a', os: '' } })).toThrow(/device` and `os`/);
+    expect(() => mobai({ platform: 'ios', app, cloud: { provider: 'nope', device: 'a', os: '1' } })).toThrow(/needs a provider/);
+    expect(() => mobai({ platform: 'ios', app, cloud: { provider: 'saucelabs', device: 'a', os: '' } })).toThrow(/device` and `os`/);
   });
 });

@@ -23,25 +23,21 @@ Configure iOS and Android targets:
 
 ```ts
 // e2e.config.ts
-import type { E2EConfig } from 'e2e';
+import { defineConfig } from 'e2e';
 import { mobai, mobaiReporter } from '@mobai-app/e2e';
 
-export default {
+const app = { bundleId: 'com.example.app' };
+
+export default defineConfig({
   targets: [
-    {
-      name: 'iphone',
-      engine: mobai({ platform: 'ios' }),
-      app: { bundleId: 'com.example.app' },
-    },
-    {
-      name: 'pixel',
-      engine: mobai({ platform: 'android' }),
-      app: { bundleId: 'com.example.app' },
-    },
+    { name: 'iphone', engine: mobai({ platform: 'ios', app }) },
+    { name: 'pixel', engine: mobai({ platform: 'android', app }) },
   ],
   reporters: ['list', mobaiReporter()], // Pro: dashboard uploads
-} satisfies E2EConfig;
+});
 ```
+
+This version needs e2e 0.27 or newer. On e2e 0.26 or older, use `@mobai-app/e2e@0.1`; see [Upgrade from 0.1](#upgrade-from-01).
 
 Write tests using the standard `e2e` API:
 
@@ -71,9 +67,9 @@ MobAI discovers the devices available to the host, including:
 Select devices by name or ID:
 
 ```ts
-mobai({ platform: 'ios', device: 'iPhone 17' });                 // one device
-mobai({ platform: 'ios', device: ['iPhone 17', 'iPhone Air'] }); // selected devices
-mobai({ platform: 'ios' });                                      // all available iOS devices
+mobai({ platform: 'ios', app, device: 'iPhone 17' });                 // one device
+mobai({ platform: 'ios', app, device: ['iPhone 17', 'iPhone Air'] }); // selected devices
+mobai({ platform: 'ios', app });                                      // all available iOS devices
 ```
 
 When multiple devices are selected, `e2e` runs test files in parallel, one test file per device at a time. Parallel execution requires Pro. The Free plan runs on one device at a time.
@@ -85,6 +81,7 @@ Provision a device for the duration of the run:
 ```ts
 engine: mobai({
   platform: 'ios',
+  app: { appPath: 'build/App.ipa' },
   cloud: {
     provider: 'browserstack',
     device: 'iPhone 15 Pro',
@@ -95,7 +92,7 @@ engine: mobai({
 
 Supported `provider` values are `'browserstack'`, `'saucelabs'`, and `'awsdevicefarm'`. Use device and OS names from the provider's catalog.
 
-The app comes from the target's `.ipa` or `.apk`, unless you set `cloud.app` to a local build or an uploaded app reference (`bs://...`, `storage:...`, or `arn:...`). Set `virtual: true` to use the provider's simulators or emulators. Pass provider-specific capabilities through `options`. A list of cloud configurations opens one device per entry.
+The app comes from `app.appPath` when it is an `.ipa` or `.apk`, unless you set `cloud.app` to a local build or an uploaded app reference (`bs://...`, `storage:...`, or `arn:...`). Set `virtual: true` to use the provider's simulators or emulators. Pass provider-specific capabilities through `options`. A list of cloud configurations opens one device per entry.
 
 The MobAI host reads provider credentials from its environment:
 
@@ -130,7 +127,7 @@ Devices on other hosts require Pro.
 Instead of tearing down a failed session, MobAI can leave the device on the screen where the test stopped:
 
 ```ts
-engine: mobai({ platform: 'ios', holdOnFailure: '10m' }),
+engine: mobai({ platform: 'ios', app, holdOnFailure: '10m' }),
 reporters: ['list', mobaiReporter()],
 ```
 
@@ -158,7 +155,7 @@ Dashboard uploads require a Pro API key and a linked project.
 Enable logs for each test:
 
 ```ts
-engine: mobai({ platform: 'ios', deviceLogs: true }),
+engine: mobai({ platform: 'ios', app, deviceLogs: true }),
 ```
 
 MobAI collects warnings and errors from iOS syslog, simulator logs, or Android logcat. Entries are attached to the step that was running when they occurred. The reporter uploads captured logs with failed tests.
@@ -167,37 +164,35 @@ Use `deviceLogs: { process, level }` to filter the output. On iOS, `process` is 
 
 ## Control the device from tests
 
-Alongside `app` and `screen`, `@mobai-app/e2e` provides a `device` fixture for device-level actions: installing apps, changing system settings, gestures, permissions, and more.
-
-Create a typed fixture once:
+`@mobai-app/e2e` adds device-level actions to the test's `context`: installing apps, changing system settings, gestures, permissions, and more. Type `test` from your config once:
 
 ```ts
 // tests/fixtures.ts
 import { test as base } from 'e2e';
-import type { Device } from '@mobai-app/e2e';
+import type config from '../e2e.config';
 
-export const test = base.extend<{ device: Device }>();
+export const test = base.extend<{}, {}, typeof config>();
 export { expect } from 'e2e';
 ```
 
-Then use it in tests:
+Then use them in tests:
 
 ```ts
 // tests/settings.e2e.ts
 import { expect, test } from './fixtures';
 
-test('dark mode', async ({ app, device, screen }) => {
-  await device.setAppearance('dark');
+test('dark mode', async ({ app, context, screen }) => {
+  await context.setAppearance('dark');
   await app.open();
   await expect(screen.getByText('Settings')).toBeVisible();
 });
 ```
 
-### Device API
+### Context methods
 
-| Method | Description |
+| Method on `context` | Description |
 | --- | --- |
-| `installApp(path?)` | Install an `.app`, `.ipa`, or `.apk` (defaults to the target's `app.appPath`) |
+| `installApp(path?)` | Install an `.app`, `.ipa`, or `.apk` (defaults to `app.appPath`) |
 | `openApp(app, { relaunch?, launchArguments?, launchEnvironment? })` | Bring an app to the foreground, or restart it with this launch's arguments and environment variables (environment: iOS) |
 | `closeApp(app?)` | Close an app |
 | `clearAppState(app?)` | Erase app data |
@@ -205,8 +200,7 @@ test('dark mode', async ({ app, device, screen }) => {
 | `openLink(url, { app? })` | Open a deep link or URL |
 | `foregroundApp()` | Get the foreground app |
 | `installedApps()` | List installed apps with bundle ID, name, and version |
-| `home()`, `back()` | Go home or back |
-| `dismissKeyboard()` | Dismiss the keyboard |
+| `home()` | Go home |
 | `clipboard()`, `setClipboard(text)` | Read or write clipboard text |
 | `setLocation({ latitude, longitude })`, `clearLocation()` | Set or clear the simulated location |
 | `setAppearance('light' \| 'dark')` | Change appearance |
@@ -222,14 +216,16 @@ test('dark mode', async ({ app, device, screen }) => {
 | `twoFingerTap(at?)` | Tap with two fingers |
 | `collectList(list?)` | Scroll to the end of a list and collect row text |
 | `siri(command)` | Send a Siri command and return the response (iOS) |
-| `locator(selector)` | Create a locator using MobAI syntax, e.g. `id=login` or `text~=Sign` |
+| `expectScreenChange(action, { timeout? })` | Run an action and fail unless the screen changed |
+
+`screen.locator(selector)` creates a locator from MobAI syntax, e.g. `id=login` or `text~=Sign`. `context.metadata` has the `deviceId` and `deviceName`.
 
 The `at` argument accepts a locator (its center is used) or a screen point. Coordinates can be absolute screen points or percentages.
 
 Each point of a drag path can set `durationMs` (300 ms by default) and `holdMs`:
 
 ```ts
-await device.drag([
+await context.drag([
   { x: 2, y: '50%' },
   { x: '40%', y: '50%', durationMs: 400, holdMs: 200 },
   { x: '90%', y: '50%', durationMs: 150 },
@@ -239,14 +235,16 @@ await device.drag([
 To assert that an action actually changed the screen:
 
 ```ts
-await expect(device).toChangeScreen(() => screen.getByText('Continue').tap());
+await context.expectScreenChange(() => screen.getByText('Continue').tap());
 ```
 
 If the selected device doesn't support a requested operation, the method throws `UNSUPPORTED_CAPABILITY`.
 
 ### Supported `e2e` features
 
-The engine supports all `screen` queries and locator actions except `hover`, `secondaryTap`, and `setInputFiles`. It also supports keyboard input, `app.open()`, `app.restart()`, `app.clearState()`, screenshots with secure fields masked, and video recording.
+The engine supports all `screen` queries and locator actions except `hover`, `secondaryTap`, `multiTap`, `blur`, `scrollTo`, and `setInputFiles`. It also supports keyboard input, `app.open()` and `app.close()`, `screen.navigate()` with a deep link or URL, `context.storage.clear()`, screenshots with secure fields masked, and video recording.
+
+`app.open()` launches the app fresh the first time in a test, then brings it forward; `app.open({ restart: true })` relaunches it and also takes `launchArguments` and `launchEnvironment`. e2e keeps MP4 recordings only, so a physical iPhone, which records MJPEG, leaves a test without a video.
 
 `selectOption` works with iOS picker wheels and Android number pickers.
 
@@ -261,6 +259,7 @@ In CI, set `MOBAI_API_KEY` so the host can use your MobAI plan without an intera
 | Option | Default | Description |
 | --- | --- | --- |
 | `platform` | Required | `'ios'` or `'android'` |
+| `app` | Required | The app under test: `bundleId`, `appPath` or both, and `launchArguments` |
 | `device` | All devices on the platform | Device name, ID, or array of names or IDs |
 | `apiKey` | `MOBAI_API_KEY` | API key for a host started by the engine |
 | `baseUrl` | `http://127.0.0.1:8686` (`MOBAI_HOST_URL`) | Address of a MobAI host |
@@ -272,7 +271,23 @@ In CI, set `MOBAI_API_KEY` so the host can use your MobAI plan without an intera
 | `transition` | `500` | Milliseconds to let a control introduced by the previous action settle before acting on it |
 | `settle` | `150` | Milliseconds after an agent action before the next screen inspection, or `false` |
 | `keyboardNodes` | `false` | Include soft-keyboard keys in the screen tree |
-| `launchEnvironment` | None | Environment variables for every fresh launch of the target's app (iOS), as `app.launchArguments` are for arguments |
+| `launchEnvironment` | None | Environment variables for every fresh launch of the app (iOS), as `app.launchArguments` are for arguments |
+
+## Upgrade from 0.1
+
+e2e 0.27 replaced the contract engines are built on, so this version runs on e2e 0.27 and newer only.
+
+| Before | After |
+| --- | --- |
+| `{ engine: mobai({ platform }), app: { bundleId } }` | `{ engine: mobai({ platform, app: { bundleId } }) }` |
+| `device.setAppearance('dark')` and the other `device` methods | `context.setAppearance('dark')` |
+| `device.locator('id=login')` | `screen.locator('id=login')` |
+| `device.back()`, `device.dismissKeyboard()` | `screen.back()`, `screen.keyboard.dismiss()` |
+| `expect(device).toChangeScreen(action)` | `context.expectScreenChange(action)` |
+| `app.restart()` | `app.open({ restart: true })` |
+| `app.clearState()` | `context.storage.clear()`, then `app.open()` |
+
+Two targets of one run can no longer share a named device: give each its own, or run them one at a time with `--target`.
 
 ## Run tests from the MobAI editor
 

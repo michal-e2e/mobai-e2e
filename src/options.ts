@@ -1,5 +1,6 @@
 /** What `mobai()` takes. */
 
+import type { MobaiAppOptions } from './app.ts';
 import type { DeviceLogOptions } from './logs.ts';
 
 export type MobaiPlatform = 'ios' | 'android';
@@ -7,12 +8,13 @@ export type MobaiPlatform = 'ios' | 'android';
 export interface MobaiOptions {
   /** Platform the target's device runs. */
   readonly platform: MobaiPlatform;
+  /** The app under test: an installed app (`bundleId`) or a build (`appPath`). */
+  readonly app: MobaiAppOptions;
   /**
    * Device to drive: a device id as MobAI lists it (a simulator UDID, an
    * adb serial, a phone's UDID), or a device name. A list is a pool: the
-   * engine declares one worker per entry and worker slot `n` drives the
-   * `n`th. Omitted, the pool is every connected device of the platform at
-   * `prepare`, as many as the run has slots. The environment variable
+   * engine runs one worker per entry. Omitted, the pool is every connected
+   * device of the platform when the run starts, as many as it has workers. The environment variable
    * `MOBAI_E2E_DEVICE` picks the first worker's device, which is how a run
    * started from the MobAI editor uses the device the user selected.
    */
@@ -49,8 +51,8 @@ export interface MobaiOptions {
   readonly keyboardNodes?: boolean | undefined;
   /**
    * Environment variables every fresh launch of the target's app gets
-   * (`app.open()`, `app.restart()`, `app.clearState()`), as the target's
-   * `app.launchArguments` are for arguments. iOS only: Android has no
+   * (`app.open()`, `app.open({ restart: true })`), as `app.launchArguments`
+   * are for arguments. iOS only: Android has no
    * per-process environment, so pass intent extras with `app.launchArguments`.
    */
   readonly launchEnvironment?: Readonly<Record<string, string>> | undefined;
@@ -66,7 +68,7 @@ export interface MobaiOptions {
   readonly holdOnFailure?: string | number | undefined;
   /**
    * Run on a device farm instead of a device the host already lists: the host
-   * opens one session per entry at `prepare` (a list is a pool, one worker per
+   * opens one session per entry as the run starts (a list is a pool, one worker per
    * entry) and ends them when the run finishes. Provider credentials come from
    * the host's environment (`BROWSERSTACK_USERNAME`/`_ACCESS_KEY`,
    * `SAUCE_USERNAME`/`_ACCESS_KEY`/`SAUCE_REGION`, `AWS_ACCESS_KEY_ID`/
@@ -94,8 +96,8 @@ export interface CloudDevice {
   readonly virtual?: boolean | undefined;
   /**
    * The app under test: a local `.ipa`/`.apk` (uploaded by the host) or an
-   * uploaded ref (`bs://…`, `storage:…`, `arn:…`). Default: the target's
-   * `app.appPath` when it is an `.ipa` or `.apk`.
+   * uploaded ref (`bs://…`, `storage:…`, `arn:…`). Default: the
+   * engine's `app.appPath` when it is an `.ipa` or `.apk`.
    */
   readonly app?: string | undefined;
   /** Provider job options (capabilities), passed to the provider as they are. */
@@ -104,6 +106,7 @@ export interface CloudDevice {
 
 export const MOBAI_OPTION_KEYS: readonly string[] = Object.keys({
   platform: true,
+  app: true,
   device: true,
   baseUrl: true,
   localApiToken: true,

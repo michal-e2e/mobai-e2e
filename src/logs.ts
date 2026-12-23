@@ -1,13 +1,16 @@
 /**
  * Device logs as evidence: while an attempt runs, the device's log lines
  * (iOS syslog or the simulator's log stream, Android logcat) go to the
- * harness as the attempt's app log, the place e2e keeps what the app did on
+ * harness as `system` events, the place e2e keeps what the system did on
  * its own. The trace shows them under the step that was running, the report
  * keeps them, and `mobaiReporter()` uploads them with a failed case.
  */
 
-import type { AppLogEntry } from 'e2e/engine';
+import type { EngineEvent } from 'e2e/engine';
 import type { HostClient, HostLogEntry } from './client.ts';
+
+/** A device log line as the engine reports it. */
+export type DeviceLogEvent = Extract<EngineEvent, { type: 'system' }>;
 
 export type LogLevel = 'error' | 'warning' | 'info';
 
@@ -32,7 +35,7 @@ const SIMULATOR_TYPES: Readonly<Record<string, LogLevel | undefined>> = { E: 'er
 const REPLAY_SLACK_MS = 10_000;
 
 /** One host log line as an app log entry, or undefined for a line below the level or with no level worth keeping. */
-export function toAppLog(entry: HostLogEntry, platform: 'ios' | 'android', floor: LogLevel): AppLogEntry | undefined {
+export function toAppLog(entry: HostLogEntry, platform: 'ios' | 'android', floor: LogLevel): DeviceLogEvent | undefined {
   let level: LogLevel | undefined;
   let text: string;
   if (platform === 'android') {
@@ -54,7 +57,7 @@ export function toAppLog(entry: HostLogEntry, platform: 'ios' | 'android', floor
     }
   }
   if (level === undefined || RANK[level] < RANK[floor] || text.trim() === '') return undefined;
-  return { source: 'system', level, text };
+  return { type: 'system', level, text };
 }
 
 function androidLevel(level: string | undefined): LogLevel | undefined {
@@ -103,7 +106,7 @@ export function captureDeviceLogs(
   device: string,
   platform: 'ios' | 'android',
   options: DeviceLogOptions,
-  appLog: (entry: AppLogEntry) => void,
+  appLog: (entry: DeviceLogEvent) => void,
 ): LogCapture {
   const controller = new AbortController();
   const floor = options.level ?? 'warning';

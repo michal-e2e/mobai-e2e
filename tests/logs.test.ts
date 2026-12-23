@@ -1,11 +1,10 @@
-import type { AppLogEntry } from 'e2e/engine';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HostClient } from '../src/client.ts';
-import { captureDeviceLogs, isReplayed, toAppLog } from '../src/logs.ts';
+import { captureDeviceLogs, isReplayed, toAppLog, type DeviceLogEvent } from '../src/logs.ts';
 
 describe('device log lines', () => {
   it('reads Android levels and keeps the tag', () => {
-    expect(toAppLog({ level: 'E', tag: 'AndroidRuntime', message: 'FATAL EXCEPTION: main' }, 'android', 'warning')).toEqual({ source: 'system', level: 'error', text: 'AndroidRuntime: FATAL EXCEPTION: main' });
+    expect(toAppLog({ level: 'E', tag: 'AndroidRuntime', message: 'FATAL EXCEPTION: main' }, 'android', 'warning')).toEqual({ type: 'system', level: 'error', text: 'AndroidRuntime: FATAL EXCEPTION: main' });
     expect(toAppLog({ level: 'W', tag: 'OkHttp', message: 'timeout' }, 'android', 'warning')?.level).toBe('warning');
     expect(toAppLog({ level: 'I', tag: 'Activity', message: 'start' }, 'android', 'warning')).toBeUndefined();
     expect(toAppLog({ level: 'I', tag: 'Activity', message: 'start' }, 'android', 'info')?.level).toBe('info');
@@ -14,7 +13,7 @@ describe('device log lines', () => {
 
   it("reads the simulator's compact type column", () => {
     const line = (type: string) => ({ timestamp: '2026-10-17 10:24:18.397', process: `${type} Example`, pid: '65817:ad8e761', message: `${type} Example[65817:ad8e761] (Net) request failed` });
-    expect(toAppLog(line('E'), 'ios', 'warning')).toEqual({ source: 'system', level: 'error', text: 'E Example[65817:ad8e761] (Net) request failed' });
+    expect(toAppLog(line('E'), 'ios', 'warning')).toEqual({ type: 'system', level: 'error', text: 'E Example[65817:ad8e761] (Net) request failed' });
     expect(toAppLog(line('F'), 'ios', 'warning')?.level).toBe('error');
     expect(toAppLog(line('Df'), 'ios', 'warning')).toBeUndefined();
     expect(toAppLog(line('Df'), 'ios', 'info')?.level).toBe('info');
@@ -27,7 +26,7 @@ describe('device log lines', () => {
   });
 
   it("reads a phone's syslog levels", () => {
-    expect(toAppLog({ process: 'Example', level: 'Error', message: 'boom' }, 'ios', 'warning')).toEqual({ source: 'system', level: 'error', text: 'Example: boom' });
+    expect(toAppLog({ process: 'Example', level: 'Error', message: 'boom' }, 'ios', 'warning')).toEqual({ type: 'system', level: 'error', text: 'Example: boom' });
     expect(toAppLog({ process: 'Example', level: 'Notice', message: 'hello' }, 'ios', 'info')?.level).toBe('info');
     expect(toAppLog({ process: 'Example', level: 'Debug', message: 'noise' }, 'ios', 'info')).toBeUndefined();
   });
@@ -61,12 +60,12 @@ describe('device log capture', () => {
       });
       return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
     });
-    const got: AppLogEntry[] = [];
+    const got: DeviceLogEvent[] = [];
     const capture = captureDeviceLogs(new HostClient('http://host:8686'), 'SIM 1', 'ios', { process: 'Example' }, (entry) => got.push(entry));
     await vi.waitFor(() => expect(got).toHaveLength(1));
     await capture.stop();
     expect(asked).toBe('http://host:8686/api/v1/devices/SIM%201/logs?process=Example');
-    expect(got).toEqual([{ source: 'system', level: 'error', text: 'E Example[1:2] failed to load' }]);
+    expect(got).toEqual([{ type: 'system', level: 'error', text: 'E Example[1:2] failed to load' }]);
   });
 
   it('a host that cannot stream costs the logs, not the test', async () => {

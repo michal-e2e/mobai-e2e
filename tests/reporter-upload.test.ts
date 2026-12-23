@@ -90,6 +90,8 @@ function finishedRun(): FinishedRun {
     artifactsRoot: path.join(root, '.e2e', 'results'),
     aiTracePath: undefined,
     traces: new Map(),
+    outputDir: path.join(root, '.e2e'),
+    redact: (text: string) => text,
   };
 }
 

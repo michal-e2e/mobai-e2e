@@ -5,7 +5,7 @@
  */
 
 import { EngineError } from 'e2e/engine';
-import { cancelled, failure, invalidState, unsupported } from './errors.ts';
+import { aborted, failure, invalidState, unsupported } from './errors.ts';
 
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:8686';
 
@@ -208,7 +208,7 @@ export class HostClient {
         ...(signal === undefined ? {} : { signal }),
       });
     } catch (cause) {
-      if (signal?.aborted) throw cancelled(`${label} cancelled`);
+      if (signal?.aborted) throw aborted(label, signal, method !== 'GET');
       throw failure(prefixed(label, `MobAI host at ${this.baseUrl} is unreachable (${messageOf(cause)})`), cause);
     }
     const text = await response.text();

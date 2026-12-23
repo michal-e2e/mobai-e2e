@@ -1,8 +1,8 @@
 /**
  * The MobAI surface: one device driven through the MobAI host's HTTP API,
  * exposed to the runner as the contract's observe/locate/perform members.
- * It owns the id space (one fresh generation per observation), the attempt
- * state (artifact directory, screenshot counter, recording), and every
+ * It owns the id space (one fresh generation per observation), whether the
+ * test has opened the app, the recording, and every
  * translation between the contract's vocabulary and the host's routes. The
  * runner owns everything else.
  *
@@ -11,7 +11,9 @@
  * scrolls the whole screen.
  */
 
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, openAsBlob } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   ConfigurationError,
@@ -21,21 +23,16 @@ import {
   raceAbort,
   rejectUnknownKeys,
   resolveExpression,
-  type EngineAppInfo,
-  type EngineAttemptContext,
-  type EngineCleanupContext,
-  type EngineFinishInfo,
-  type EngineInitInfo,
+  TestError,
+  type EngineCall,
+  type EngineLaunchOptions,
   type EngineObserveOptions,
-  type EnginePrepareInfo,
-  type EnginePrepareResult,
+  type EngineScreenshotOptions,
   type EngineSnapshot,
   type LocatorAction,
   type LocatorExpression,
-  type Momentum,
   type NodeRef,
   type ObservationPixels,
-  type OperationContext,
   type PointerAction,
   type ScrollDirection,
   type SelectOption,
@@ -44,14 +41,14 @@ import {
   type ViewportPoint,
   type ViewportSize,
 } from 'e2e/engine';
-import { HostClient, type HostSnapshot, type Point, type Rect } from './client.ts';
-import { cancelled, invalidState, message, notActionable, sanitizeFilename, unsupported } from './errors.ts';
-import { ensureHost, resolveBaseUrl, resolveLocalApiToken } from './host.ts';
+import type { LaunchOptions, MobaiAppOptions } from './app.ts';
+import type { HostClient, HostSnapshot, Point, Rect } from './client.ts';
+import { aborted, invalidState, notActionable, unsupported } from './errors.ts';
 import { captureDeviceLogs, deviceLogOptions, type DeviceLogOptions, type LogCapture } from './logs.ts';
 import { centreOf, isWithin, projectSnapshot, ROOT_ID, screenRoot, type ProjectedNode, type ProjectedSnapshot } from './nodes.ts';
 import { DEFAULT_LONG_PRESS_MS, DEFAULT_SETTLE_MS, DEFAULT_TRANSITION_MS, MOBAI_OPTION_KEYS, TOGGLE_TAP_HOLD_MS, type MobaiOptions } from './options.ts';
 import { maskPng, readPngSize } from './png.ts';
-import { DevicePool, type SlotBinding } from './pool.ts';
+import type { SlotBinding } from './pool.ts';
 import { matchSelector } from './selector.ts';
 
 /** The hold a tap on this node needs: a switch or checkbox flips only on a held touch. */
@@ -72,11 +69,10 @@ interface NodeBinding {
   readonly scrollContainer: Rect | undefined;
 }
 
-interface Attempt {
-  readonly attemptId: string;
-  readonly artifactsDir: string;
-  screenshots: number;
-  video: { readonly outBase: string; startedAt: string } | undefined;
+/** A recording under way: the host writes it beside `outBase`, in a folder that lasts until the handle closes. */
+interface Recording {
+  readonly outBase: string;
+  startedAt: string;
 }
 
 const MAX_LOCATED_REFS = 2048;
@@ -92,6 +88,8 @@ const OPTION_ROLES: ReadonlySet<string> = new Set(['listitem', 'menuitem', 'text
  */
 const MAX_SETTLE_MS = 3_000;
 const MAX_SCROLL_INTO_VIEW = 8;
+/** Each step toward a node outside its list: a quarter of the list, so the node is not scrolled past. */
+const SCROLL_INTO_VIEW_SHARE = 0.25;
 
 function sameRect(a: Rect | undefined, b: Rect | undefined): boolean {
   if (a === undefined || b === undefined) return false;
@@ -110,12 +108,11 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-/** The finger gesture that scrolls one rect's content in `direction`. */
-export function swipeWithin(rect: Rect, direction: ScrollDirection, momentum: Momentum | undefined): { from: Point; to: Point } {
-  const ratio = momentum === 'fast' ? 0.8 : momentum === 'slow' ? 0.25 : 0.5;
+/** Finger travel over `rect` that scrolls its content in `direction` by `share` of the rect, through its centre. */
+export function swipeWithin(rect: Rect, direction: ScrollDirection, share: number): { from: Point; to: Point } {
   const centre = centreOf(rect);
-  const dx = (rect.width * ratio) / 2;
-  const dy = (rect.height * ratio) / 2;
+  const dx = (rect.width * share) / 2;
+  const dy = (rect.height * share) / 2;
   switch (direction) {
     case 'down':
       return { from: { x: centre.x, y: centre.y + dy }, to: { x: centre.x, y: centre.y - dy } };
@@ -128,31 +125,22 @@ export function swipeWithin(rect: Rect, direction: ScrollDirection, momentum: Mo
   }
 }
 
-/**
- * A screen scroll on iOS: two drags from the centre over 80% of the screen,
- * kept 50pt inside the edge. Each holds 50ms before lift so the content
- * stops instead of coasting.
- */
-const SCROLL_SHARE = 0.8;
-const SCROLL_EDGE_INSET = 50;
-const SCROLL_DRAG_MS = 200;
+/** The share of a rect one drag covers at most, so it starts and ends clear of the edges, where the system's own gestures begin. */
+const MAX_DRAG_SHARE = 0.8;
+/** On iOS a screen scroll holds before lift, so the content stops instead of coasting. */
 const SCROLL_HOLD_MS = 50;
-const SCROLL_DRAGS = 2;
 
-/** One drag of the screen scroll: from the centre toward `direction`'s content, clamped inside the edges. */
-export function screenScrollDrag(viewport: ViewportSize, direction: ScrollDirection): { from: Point; to: Point } {
-  const from = { x: Math.round(viewport.width / 2), y: Math.round(viewport.height / 2) };
-  const dx = Math.round(viewport.width * SCROLL_SHARE);
-  const dy = Math.round(viewport.height * SCROLL_SHARE);
-  const clamp = (value: number, size: number) => Math.min(Math.max(value, SCROLL_EDGE_INSET), size - SCROLL_EDGE_INSET);
-  // Scrolling down reveals what is below, so the finger travels up.
-  const to = {
-    down: { x: from.x, y: clamp(from.y - dy, viewport.height) },
-    up: { x: from.x, y: clamp(from.y + dy, viewport.height) },
-    right: { x: clamp(from.x - dx, viewport.width), y: from.y },
-    left: { x: clamp(from.x + dx, viewport.width), y: from.y },
-  }[direction];
-  return { from, to };
+/** The equal drags that scroll `rect` by `distance` of its size: more than one when a single drag would reach the edges. */
+export function scrollDrags(rect: Rect, direction: ScrollDirection, distance: number): readonly { from: Point; to: Point }[] {
+  const count = Math.max(1, Math.ceil(distance / MAX_DRAG_SHARE - 1e-9));
+  return Array.from({ length: count }, () => swipeWithin(rect, direction, distance / count));
+}
+
+/** Refuses a scroll the call has no time left for, before the first drag touches the screen. */
+function requireTime(call: EngineCall, neededMs: number): void {
+  if (neededMs > call.timeoutMs) {
+    throw new EngineError('OPERATION_TIMEOUT', `the swipe takes ${neededMs}ms, but the step has ${Math.round(call.timeoutMs)}ms left`, { retryable: false });
+  }
 }
 
 function transitionMs(transition: MobaiOptions['transition']): number {
@@ -190,70 +178,90 @@ function tellHarness(call: () => void): void {
   }
 }
 
+/** The engine's options, checked and with their defaults. */
+export interface SurfaceSettings {
+  readonly transitionMs: number;
+  readonly settleMs: number;
+  readonly logOptions: DeviceLogOptions | undefined;
+}
+
+/** Checks the engine's options when the config loads. */
+export function surfaceSettings(options: MobaiOptions): SurfaceSettings {
+  rejectUnknownKeys('mobai()', options, MOBAI_OPTION_KEYS);
+  if (options.platform !== 'ios' && options.platform !== 'android') {
+    throw new ConfigurationError('INVALID_CONFIG', "mobai: `platform` must be 'ios' or 'android'");
+  }
+  const logOptions = deviceLogOptions(options.deviceLogs);
+  if (logOptions !== undefined) {
+    rejectUnknownKeys('mobai({ deviceLogs })', logOptions, ['level', 'process']);
+    const level = logOptions.level;
+    if (level !== undefined && level !== 'error' && level !== 'warning' && level !== 'info') {
+      throw new ConfigurationError('INVALID_CONFIG', `mobai: \`deviceLogs.level\` must be 'error', 'warning' or 'info', got ${JSON.stringify(level)}`);
+    }
+  }
+  checkLaunchEnvironment(options.launchEnvironment, options.platform);
+  return { transitionMs: transitionMs(options.transition), settleMs: settleMs(options.settle), logOptions };
+}
+
+/** What one handle is opened with. */
+export interface SurfaceContext {
+  readonly options: MobaiOptions;
+  readonly settings: SurfaceSettings;
+  readonly app: MobaiAppOptions;
+  readonly projectRoot: string;
+  readonly client: HostClient;
+  readonly binding: SlotBinding;
+  readonly launch: Pick<EngineLaunchOptions, 'onEvent' | 'traced'>;
+}
+
 export class MobaiSurface {
-  readonly pool: DevicePool;
-  private client: HostClient | undefined;
-  private binding: SlotBinding | undefined;
-  private attempt: Attempt | undefined;
-  private screenSink: ((snapshot: EngineSnapshot) => void) | undefined;
+  readonly options: MobaiOptions;
+  readonly binding: SlotBinding;
+  private readonly client: HostClient;
+  private readonly app: MobaiAppOptions;
+  private readonly projectRoot: string;
+  private readonly launch: SurfaceContext['launch'];
+  private readonly transitionMs: number;
+  private readonly settleMs: number;
+  private readonly logs: LogCapture | undefined;
   private generation = new Map<string, NodeBinding>();
   private readonly located = new Map<string, NodeBinding>();
   private idCounter = 0;
-  private app: EngineAppInfo = {};
-  private projectRoot = process.cwd();
   /** The app `appPath` installed through `installApp`, so `app.open()` can launch it. */
   private installedApp: string | undefined;
-  private readonly transitionMs: number;
-  private readonly settleMs: number;
+  /** Whether the test has an app open: until then, and after a close, there is no screen to read or act on. */
+  private appOpen = false;
+  /** Whether this handle launched the pinned app: its first launch is a fresh one, whatever an earlier test left running. */
+  private launchedPinned = false;
   private lastActionAt = 0;
   private indexBeforeAction: readonly ProjectedNode[] | undefined;
   private latestIndex: readonly ProjectedNode[] | undefined;
   private knownViewport: ViewportSize | undefined;
   private readonly inflight = new Set<Promise<unknown>>();
-  private readonly logOptions: DeviceLogOptions | undefined;
-  private logs: LogCapture | undefined;
+  private recording: Recording | undefined;
+  private recordings = 0;
+  private recordingDir: Promise<string> | undefined;
 
-  constructor(readonly options: MobaiOptions) {
-    rejectUnknownKeys('mobai()', options, MOBAI_OPTION_KEYS);
-    if (options.platform !== 'ios' && options.platform !== 'android') {
-      throw new ConfigurationError('INVALID_CONFIG', "mobai: `platform` must be 'ios' or 'android'");
+  constructor(context: SurfaceContext) {
+    this.options = context.options;
+    this.binding = context.binding;
+    this.client = context.client;
+    this.app = context.app;
+    this.projectRoot = context.projectRoot;
+    this.launch = context.launch;
+    this.transitionMs = context.settings.transitionMs;
+    this.settleMs = context.settings.settleMs;
+    const { logOptions } = context.settings;
+    if (logOptions !== undefined) {
+      this.logs = captureDeviceLogs(this.client, this.binding.id, this.platform, logOptions, (entry) => this.launch.onEvent?.(entry));
     }
-    this.logOptions = deviceLogOptions(options.deviceLogs);
-    if (this.logOptions !== undefined) {
-      rejectUnknownKeys('mobai({ deviceLogs })', this.logOptions, ['level', 'process']);
-      const level = this.logOptions.level;
-      if (level !== undefined && level !== 'error' && level !== 'warning' && level !== 'info') {
-        throw new ConfigurationError('INVALID_CONFIG', `mobai: \`deviceLogs.level\` must be 'error', 'warning' or 'info', got ${JSON.stringify(level)}`);
-      }
-    }
-    checkLaunchEnvironment(options.launchEnvironment, options.platform);
-    this.transitionMs = transitionMs(options.transition);
-    this.settleMs = settleMs(options.settle);
-    this.pool = new DevicePool(options, () => this.hostClient(process.env));
   }
 
   get platform(): 'ios' | 'android' {
     return this.options.platform;
   }
 
-  /** The client for the host the run's environment names; made once per surface. */
-  hostClient(env: Readonly<Record<string, string | undefined>>): HostClient {
-    this.client ??= new HostClient(resolveBaseUrl(this.options, env), resolveLocalApiToken(this.options, env));
-    return this.client;
-  }
-
-  /** The device this worker drives; INVALID_STATE before init. */
-  deviceId(): string {
-    if (this.binding === undefined) throw invalidState('the mobai engine is not initialized');
-    return this.binding.id;
-  }
-
-  /** The device label for messages and the report. */
-  get deviceLabel(): string | undefined {
-    return this.binding?.name;
-  }
-
-  /** The app `app.open()` launches: the target's `bundleId`, else the app its build installed. */
+  /** The app `app.open()` launches: `app.bundleId`, else the app its build installed. */
   get pinnedApp(): string | undefined {
     return this.app.bundleId ?? this.installedApp;
   }
@@ -262,26 +270,36 @@ export class MobaiSurface {
     return this.app.appPath;
   }
 
-  private requireClient(): HostClient {
-    if (this.client === undefined) throw invalidState('the mobai engine is not initialized');
-    return this.client;
+  /** What the report and the trace say the test ran on; the reporter finds a failed test's device by its id. */
+  info(): Readonly<Record<string, string>> {
+    const { binding } = this;
+    return {
+      platform: this.platform,
+      device: binding.name,
+      deviceId: binding.id,
+      ...(binding.os === undefined ? {} : { os: binding.os }),
+      ...(binding.model === undefined ? {} : { model: binding.model }),
+      ...(binding.virtual === undefined ? {} : { virtual: binding.virtual ? 'true' : 'false' }),
+    };
+  }
+
+  private requireApp(): void {
+    if (!this.appOpen) throw invalidState('no app is open; call app.open() or screen.navigate() first');
   }
 
   /** Runs one host command, tracked until it settles. */
   async command<T>(label: string, run: (client: HostClient, device: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
-    const client = this.requireClient();
-    const device = this.deviceId();
-    const pending = run(client, device);
+    const pending = run(this.client, this.binding.id);
     this.track(pending);
     try {
       return await pending;
     } catch (cause) {
-      if (signal?.aborted) throw cancelled(`${label} cancelled`);
+      if (signal?.aborted && !(cause instanceof EngineError)) throw aborted(label, signal);
       throw cause;
     }
   }
 
-  /** A fixture command that changes the screen: recorded as an action, so controls that arrive with it wait out the transition. */
+  /** A command that changes the screen: recorded as an action, so controls that arrive with it wait out the transition. */
   async screenCommand<T>(label: string, run: (client: HostClient, device: string) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const before = this.latestIndex;
     const result = await this.command(label, run, signal);
@@ -303,92 +321,19 @@ export class MobaiSurface {
     }
   }
 
-  // --- lifecycle ---
-
-  async prepare(info: EnginePrepareInfo): Promise<EnginePrepareResult> {
-    const client = this.hostClient(info.env);
-    await ensureHost(client, this.options, info.env, info.log, info.signal);
-    return this.pool.prepare(info);
-  }
-
-  async finish(info: EngineFinishInfo): Promise<void> {
-    // Farm sessions bill by the minute: end them first. The host also ends
-    // them when idle or on its way out, in case this never runs.
-    if (this.pool.usesCloud) {
-      try {
-        await this.hostClient(info.env).cloudEnd(info.runId, info.signal);
-      } catch (cause) {
-        info.log(`could not end the farm sessions (${message(cause)}); the host ends them after 10 idle minutes`);
-      }
+  /** Ends what the handle has running on the device. The app stays as the test left it, for a hold on failure. */
+  async dispose(signal: AbortSignal): Promise<void> {
+    await this.logs?.stop();
+    await this.settleInflight(signal).catch(() => undefined);
+    if (this.recording !== undefined) {
+      this.recording = undefined;
+      await this.command('stop recording', (client, device) => client.stopRecording(device, signal), signal).catch(() => undefined);
     }
-    // Leases exist only on a host that requires device claims; releasing one
-    // never touches the bridge, so a hold the reporter asks for still works.
-    try {
-      await this.pool.release(this.hostClient(info.env), info.targetName, info.signal);
-    } catch (cause) {
-      info.log(`could not release the device claim (${message(cause)}); the host drops it after its idle timeout`);
-    }
-    // Nothing published. A failed test's device is held by the reporter, the
-    // only part that sees the outcome.
-  }
-
-  async init(info: EngineInitInfo): Promise<void> {
-    this.projectRoot = info.projectRoot;
-    this.app = info.app;
-    this.hostClient(info.env);
-    this.binding = this.pool.binding(info.targetName, info.workerSlot, info.env);
-    if (this.binding.lease !== undefined) this.requireClient().lease(this.binding.id, this.binding.lease);
-    info.log(`driving ${this.binding.name} (${this.binding.id}) through ${this.requireClient().baseUrl}`);
-  }
-
-  async startAttempt(context: EngineAttemptContext): Promise<void> {
-    if (this.attempt !== undefined) throw invalidState('an attempt is already running on this mobai engine');
-    await this.settleInflight(context.signal);
-    this.attempt = { attemptId: context.attemptId, artifactsDir: context.artifactsDir, screenshots: 0, video: undefined };
+    this.appOpen = false;
     this.generation = new Map();
     this.located.clear();
-    this.screenSink = context.screen;
-    if (this.logOptions !== undefined) {
-      this.logs = captureDeviceLogs(this.requireClient(), this.deviceId(), this.platform, this.logOptions, context.appLog);
-    }
-    const binding = this.binding;
-    tellHarness(() =>
-      context.environment({
-        platform: this.platform,
-        ...(binding === undefined ? {} : { device: binding.name, deviceId: binding.id }),
-        ...(binding?.os === undefined ? {} : { os: binding.os }),
-        ...(binding?.model === undefined ? {} : { model: binding.model }),
-        ...(binding?.virtual === undefined ? {} : { virtual: binding.virtual ? 'true' : 'false' }),
-      }),
-    );
-  }
-
-  async endAttempt(context: EngineCleanupContext): Promise<void> {
-    await this.stopLogs();
-    const attempt = this.attempt;
-    this.attempt = undefined;
-    this.screenSink = undefined;
-    this.generation = new Map();
-    this.located.clear();
-    if (attempt?.video !== undefined) {
-      await this.command('stop recording', (client, device) => client.stopRecording(device, context.signal), context.signal).catch(() => undefined);
-    }
-  }
-
-  async dispose(_context: EngineCleanupContext): Promise<void> {
-    await this.stopLogs();
-    this.attempt = undefined;
-    this.generation = new Map();
-    this.located.clear();
-    this.installedApp = undefined;
-    this.knownViewport = undefined;
-    this.binding = undefined;
-  }
-
-  private async stopLogs(): Promise<void> {
-    const logs = this.logs;
-    this.logs = undefined;
-    await logs?.stop();
+    const dir = await this.recordingDir?.catch(() => undefined);
+    if (dir !== undefined) await rm(dir, { recursive: true, force: true });
   }
 
   // --- observation ---
@@ -397,7 +342,7 @@ export class MobaiSurface {
     return this.command('snapshot', (client, device) => client.snapshot(device, { includeKeyboard: this.options.keyboardNodes === true }, signal), signal);
   }
 
-  /** The host's tree of the screen as it is now, for fixture methods that read it themselves. */
+  /** The host's tree of the screen as it is now, for context methods that read it themselves. */
   async hostSnapshot(signal: AbortSignal): Promise<HostSnapshot> {
     const raw = await this.snapshot(signal);
     if (raw.viewport.width > 0 && raw.viewport.height > 0) this.knownViewport = raw.viewport;
@@ -430,27 +375,34 @@ export class MobaiSurface {
     throw new EngineError('ENGINE_FAILURE', 'the device reported no screen geometry, so the viewport is unknown', { retryable: false });
   }
 
-  async observe(operation: OperationContext, options?: EngineObserveOptions): Promise<EngineSnapshot> {
+  async observe(options: EngineObserveOptions, operation: EngineCall): Promise<EngineSnapshot> {
+    if (options.fullPage === true) throw unsupported('a device captures its screen; there is no page beyond it');
+    this.requireApp();
     const raw = await this.snapshot(operation.signal);
     const projected = this.project(raw);
     this.generation = new Map(projected.index.map((entry) => [entry.id, this.bind(entry, projected.index)]));
     const viewport = this.viewportFor(projected);
-    const capture = options?.pixels === true ? await this.capturePixels(operation.signal, projected, viewport) : undefined;
+    const capture = options.pixels === true ? await this.capturePixels(operation.signal, projected, viewport) : undefined;
     return {
       root: screenRoot(projected.roots, viewport),
       viewport,
+      keyboardVisible: raw.keyboardShown,
       ...(projected.location === undefined ? {} : { location: projected.location }),
       ...(capture === undefined ? {} : { pixels: capture.pixels, maskedRegionCount: capture.masked }),
     };
   }
 
-  async locate(expression: LocatorExpression, operation: OperationContext): Promise<readonly SemanticNode[]> {
+  async locate(expression: LocatorExpression, operation: EngineCall): Promise<readonly SemanticNode[]> {
+    this.requireApp();
     const raw = await this.snapshot(operation.signal);
     const projected = this.project(raw);
     this.traceScreen(projected);
     const byId = new Map(projected.index.map((entry) => [entry.id, entry]));
     const matches = resolveExpression(expression, projected.roots, {
-      selector: (selector) => matchSelector(selector, projected.index).map((entry) => entry.node),
+      custom: ({ type, value }) => {
+        if (type !== 'selector' || typeof value !== 'string') throw unsupported(`a MobAI device has no "${type}" locator`);
+        return matchSelector(value, projected.index).map((entry) => entry.node);
+      },
     });
     for (const node of matches) {
       const entry = byId.get(node.ref.id);
@@ -464,8 +416,8 @@ export class MobaiSurface {
   }
 
   private traceScreen(projected: ProjectedSnapshot): void {
-    const sink = this.screenSink;
-    if (sink === undefined) return;
+    const sink = this.launch.onEvent;
+    if (sink === undefined || this.launch.traced !== true) return;
     let viewport: ViewportSize;
     try {
       viewport = this.viewportFor(projected);
@@ -474,9 +426,12 @@ export class MobaiSurface {
     }
     tellHarness(() =>
       sink({
-        root: screenRoot(projected.roots, viewport),
-        viewport,
-        ...(projected.location === undefined ? {} : { location: projected.location }),
+        type: 'snapshot',
+        snapshot: {
+          root: screenRoot(projected.roots, viewport),
+          viewport,
+          ...(projected.location === undefined ? {} : { location: projected.location }),
+        },
       }),
     );
   }
@@ -564,7 +519,7 @@ export class MobaiSurface {
    * coasting after a swipe), it is read again until two reads agree, so the
    * tap does not land on a moving list, which iOS takes as "stop scrolling".
    */
-  private async settled(entry: NodeBinding, operation: OperationContext): Promise<NodeBinding> {
+  private async settled(entry: NodeBinding, operation: EngineCall): Promise<NodeBinding> {
     const since = Date.now() - this.lastActionAt;
     if (since >= this.transitionMs + MAX_SETTLE_MS) return entry;
     const before = this.indexBeforeAction;
@@ -575,7 +530,7 @@ export class MobaiSurface {
     const remaining = this.transitionMs - since;
     if (remaining > 0) {
       await sleep(remaining, operation.signal);
-      if (operation.signal.aborted) throw cancelled('transition wait cancelled');
+      if (operation.signal.aborted) throw aborted('waiting for the control to settle', operation.signal);
     }
     let previous = entry;
     let current = await this.relocated(entry, operation);
@@ -587,7 +542,7 @@ export class MobaiSurface {
     return current;
   }
 
-  private async relocated(entry: NodeBinding, operation: OperationContext): Promise<NodeBinding> {
+  private async relocated(entry: NodeBinding, operation: EngineCall): Promise<NodeBinding> {
     const projected = this.project(await this.snapshot(operation.signal));
     const found = this.refind(entry, projected.index);
     return found === undefined ? entry : this.bind(found, projected.index);
@@ -599,7 +554,7 @@ export class MobaiSurface {
   }
 
   /** After an agent-originated action: the quiet window before the agent reads the screen. */
-  private async settleAfter(operation: OperationContext): Promise<void> {
+  private async settleAfter(operation: EngineCall): Promise<void> {
     if (operation.origin !== 'agent' || this.settleMs === 0) return;
     await sleep(this.settleMs, operation.signal);
   }
@@ -619,27 +574,25 @@ export class MobaiSurface {
 
   // --- actions ---
 
-  async perform(ref: NodeRef, action: LocatorAction, operation: OperationContext): Promise<void> {
+  async perform(ref: NodeRef, action: LocatorAction, operation: EngineCall): Promise<void> {
+    this.requireApp();
     const deterministic = operation.origin === 'test';
     if (ref.id === ROOT_ID) {
       if (action.kind !== 'swipe') throw notActionable(`the screen root takes swipe only, not ${action.kind}; act on a node`);
       const viewport = this.knownViewport;
       if (viewport === undefined) throw invalidState('no observation yet: observe before swiping the screen');
       const before = this.latestIndex;
-      if (this.platform === 'ios') {
-        // The screen scrolls and stops (screen.swipe, scrollUntilVisible, the
-        // agent's scroll); momentum is not applied, as no coast is the point.
-        // A node swipe stays a fling, which pagers need.
-        const { from, to } = screenScrollDrag(viewport, action.direction);
-        await this.command('swipe', async (client, device) => {
-          for (let i = 0; i < SCROLL_DRAGS; i += 1) {
-            await client.drag(device, from, to, { durationMs: SCROLL_DRAG_MS, pressMs: 0, holdMs: SCROLL_HOLD_MS }, operation.signal);
-          }
-        }, operation.signal);
-      } else {
-        const gesture = swipeWithin({ x: 0, y: 0, width: viewport.width, height: viewport.height }, action.direction, action.momentum ?? 'slow');
-        await this.command('swipe', (client, device) => client.swipe(device, gesture.from, gesture.to, SWIPE_MS, operation.signal), operation.signal);
-      }
+      const drags = scrollDrags({ x: 0, y: 0, width: viewport.width, height: viewport.height }, action.direction, action.distance);
+      const holdMs = this.platform === 'ios' ? SCROLL_HOLD_MS : 0;
+      requireTime(operation, drags.length * (action.durationMs + holdMs));
+      // The screen scrolls and stops (screen.swipe, scrollUntilVisible, the
+      // agent's scroll). A node swipe stays a fling, which pagers need.
+      await this.command('swipe', async (client, device) => {
+        for (const { from, to } of drags) {
+          if (this.platform === 'ios') await client.drag(device, from, to, { durationMs: action.durationMs, pressMs: 0, holdMs }, operation.signal);
+          else await client.swipe(device, from, to, action.durationMs, operation.signal);
+        }
+      }, operation.signal);
       this.markAction(before);
       await this.settleAfter(operation);
       return;
@@ -684,8 +637,10 @@ export class MobaiSurface {
         case 'swipe': {
           const rect = target.node.rect;
           if (rect === undefined) throw notActionable(`node ${target.id} has no bounds to swipe within`);
-          const gesture = swipeWithin(rect, action.direction, action.momentum);
-          return client.swipe(device, gesture.from, gesture.to, SWIPE_MS, signal);
+          const drags = scrollDrags(rect, action.direction, action.distance);
+          requireTime(operation, drags.length * action.durationMs);
+          for (const { from, to } of drags) await client.swipe(device, from, to, action.durationMs, signal);
+          return;
         }
         case 'dragTo': {
           const destination = this.resolveRef(action.target);
@@ -698,6 +653,10 @@ export class MobaiSurface {
         case 'hover':
         case 'secondaryTap':
         case 'setInputFiles':
+        case 'setInputFilePayloads':
+        case 'multiTap':
+        case 'blur':
+        case 'scrollTo':
           throw unsupported(`a touch surface cannot perform "${action.kind}"`);
       }
     }, signal);
@@ -710,7 +669,7 @@ export class MobaiSurface {
    * its nearest scrollable ancestor (else the screen) toward it, one step at
    * a time, re-finding it after each swipe.
    */
-  private async scrollIntoView(entry: NodeBinding, operation: OperationContext): Promise<void> {
+  private async scrollIntoView(entry: NodeBinding, operation: EngineCall): Promise<void> {
     const viewport = this.knownViewport;
     if (viewport === undefined) throw invalidState('no observation yet');
     let current = entry;
@@ -720,8 +679,8 @@ export class MobaiSurface {
       const container = current.scrollContainer ?? { x: 0, y: 0, width: viewport.width, height: viewport.height };
       const direction = outOfView(rect, container);
       if (direction === undefined) return;
-      const gesture = swipeWithin(container, direction, 'slow');
-      await this.requireClient().swipe(this.deviceId(), gesture.from, gesture.to, SWIPE_MS, operation.signal);
+      const gesture = swipeWithin(container, direction, SCROLL_INTO_VIEW_SHARE);
+      await this.client.swipe(this.binding.id, gesture.from, gesture.to, SWIPE_MS, operation.signal);
       await sleep(this.settleMs, operation.signal);
       const { index } = this.project(await this.snapshot(operation.signal));
       const found = this.refind(current, index);
@@ -739,9 +698,9 @@ export class MobaiSurface {
    * device turns it to the row whose text matches, so a wheel takes a label
    * or value, not an index.
    */
-  private async selectOption(entry: NodeBinding, option: SelectOption, operation: OperationContext): Promise<void> {
-    const client = this.requireClient();
-    const device = this.deviceId();
+  private async selectOption(entry: NodeBinding, option: SelectOption, operation: EngineCall): Promise<void> {
+    const { client } = this;
+    const device = this.binding.id;
     const wanted: { label?: string; value?: string; index?: number } = typeof option === 'string' ? { label: option } : option;
     if (WHEEL_KINDS.has(entry.kind)) {
       const text = wanted.label ?? wanted.value;
@@ -771,7 +730,8 @@ export class MobaiSurface {
     await client.tap(device, centreOf(chosen.node.rect), operation.signal);
   }
 
-  async performAt(point: ViewportPoint, action: PointerAction, operation: OperationContext): Promise<void> {
+  async performAt(point: ViewportPoint, action: PointerAction, operation: EngineCall): Promise<void> {
+    this.requireApp();
     const before = this.latestIndex;
     const { signal } = operation;
     await this.command(`${action.kind} at point`, (client, device) => {
@@ -789,16 +749,17 @@ export class MobaiSurface {
         case 'swipe': {
           const viewport = this.knownViewport;
           if (viewport === undefined) throw invalidState('no observation yet: observe before swiping at a point');
-          const ratio = action.momentum === 'fast' ? 0.6 : action.momentum === 'slow' ? 0.15 : 0.3;
-          const dx = viewport.width * ratio;
-          const dy = viewport.height * ratio;
+          const dx = viewport.width * action.distance;
+          const dy = viewport.height * action.distance;
+          const within = (value: number, extent: number): number => Math.min(Math.max(value, 1), extent - 1);
           const to = {
-            down: { x: point.x, y: point.y - dy },
-            up: { x: point.x, y: point.y + dy },
-            right: { x: point.x - dx, y: point.y },
-            left: { x: point.x + dx, y: point.y },
+            down: { x: point.x, y: within(point.y - dy, viewport.height) },
+            up: { x: point.x, y: within(point.y + dy, viewport.height) },
+            right: { x: within(point.x - dx, viewport.width), y: point.y },
+            left: { x: within(point.x + dx, viewport.width), y: point.y },
           }[action.direction];
-          return client.swipe(device, point, to, SWIPE_MS, signal);
+          requireTime(operation, action.durationMs);
+          return client.swipe(device, point, to, action.durationMs, signal);
         }
         case 'hover':
         case 'secondaryTap':
@@ -852,7 +813,8 @@ export class MobaiSurface {
     throw unsupported(`a device cannot press ${name}; Enter, Backspace, Space, and single characters reach the keyboard${this.platform === 'android' ? ', and Android also takes Tab, Delete, and Escape' : ''}`);
   }
 
-  async typeText(text: string, options: { readonly replace: boolean }, operation: OperationContext): Promise<void> {
+  async typeText(text: string, options: { readonly replace: boolean }, operation: EngineCall): Promise<void> {
+    this.requireApp();
     const before = this.latestIndex;
     await this.command('keyboard.type', async (client, device) => {
       if (options.replace) await client.clearText(device, operation.signal);
@@ -862,7 +824,8 @@ export class MobaiSurface {
     await this.settleAfter(operation);
   }
 
-  async pressFocusedKey(key: string, operation: OperationContext): Promise<void> {
+  async pressFocusedKey(key: string, operation: EngineCall): Promise<void> {
+    this.requireApp();
     const before = this.latestIndex;
     await this.command('keyboard.press', (client, device) => this.pressKeyOn(client, device, undefined, key, operation.signal), operation.signal);
     this.markAction(before);
@@ -880,7 +843,8 @@ export class MobaiSurface {
    * leading button is tapped when one is listed, else the interactive pop
    * gesture (a drag from the left edge) is sent.
    */
-  async back(operation: OperationContext): Promise<void> {
+  async back(operation: EngineCall): Promise<void> {
+    this.requireApp();
     const before = this.latestIndex;
     await this.command('back', async (client, device) => {
       if (this.platform === 'android') return client.pressKey(device, 'back', operation.signal);
@@ -900,18 +864,22 @@ export class MobaiSurface {
     await this.settleAfter(operation);
   }
 
-  async restart(operation: OperationContext): Promise<void> {
+  /** `app.open()`: launches the pinned app fresh the first time and on `restart`, else brings it forward as it is. */
+  async launchPinned(options: LaunchOptions, signal: AbortSignal): Promise<void> {
     const app = this.pinnedApp;
-    if (app === undefined) throw unsupported("launching the app needs the target's `app.bundleId`, or the build `app.appPath` names installed first with `device.installApp()`");
-    await this.openApp(app, { relaunch: true }, operation.signal);
+    if (app === undefined) throw unsupported('launching the app needs `app.bundleId`, or the build `app.appPath` names installed first with `context.installApp()`');
+    const relaunch = options.restart === true || !this.launchedPinned;
+    if (!relaunch && (options.launchArguments !== undefined || options.launchEnvironment !== undefined)) {
+      throw new TestError('INVALID_ARGUMENT', 'app.open(): launchArguments and launchEnvironment reach a fresh launch only, and the app is open; pass restart: true with them');
+    }
+    await this.openApp(app, { relaunch, launchArguments: options.launchArguments, launchEnvironment: options.launchEnvironment }, signal);
   }
 
-  /** Clears the pinned app's persisted state and relaunches it. */
-  async reset(operation: OperationContext): Promise<void> {
+  /** Clears the pinned app's persisted state and leaves it closed. */
+  async reset(operation: EngineCall): Promise<void> {
     const app = this.pinnedApp;
-    if (app === undefined) throw unsupported("app.clearState needs the target's `app.bundleId`, or the build `app.appPath` names installed first");
+    if (app === undefined) throw unsupported('context.storage.clear() needs `app.bundleId`, or the build `app.appPath` names installed first');
     await this.clearAppState(app, operation.signal);
-    await this.openApp(app, { relaunch: true }, operation.signal);
   }
 
   /**
@@ -923,7 +891,7 @@ export class MobaiSurface {
   async clearAppState(app: string, signal: AbortSignal): Promise<void> {
     if (this.platform === 'android') {
       await this.command('clear app state', (client, device) => client.clearAppState(device, app, signal), signal);
-      this.screenReplaced();
+      this.appClosed(app);
       return;
     }
     const build = this.app.appPath;
@@ -935,11 +903,20 @@ export class MobaiSurface {
         if (!(error instanceof EngineError) || error.code !== 'UNSUPPORTED_CAPABILITY') throw error;
       }
       if (build === undefined) {
-        throw unsupported('this iOS device cannot clear one app\'s data in place; name the build with the target\'s `app.appPath` so the engine can reinstall it, or uninstall and install it in the test');
+        throw unsupported('this iOS device cannot clear one app\'s data in place; name the build with `app.appPath` so the engine can reinstall it, or uninstall and install it in the test');
       }
       await client.uninstallApp(device, app, signal).catch(() => undefined);
       await client.installApp(device, path.resolve(this.projectRoot, build), signal);
     }, signal);
+    this.appClosed(app);
+  }
+
+  /** The app is gone from the screen; when it is the pinned one, nothing is open until the test opens it again. */
+  private appClosed(app: string): void {
+    if (app === this.pinnedApp) {
+      this.appOpen = false;
+      this.launchedPinned = false;
+    }
     this.screenReplaced();
   }
 
@@ -965,24 +942,26 @@ export class MobaiSurface {
         signal,
       );
     }, signal);
+    this.appOpen = true;
+    if (app === this.pinnedApp) this.launchedPinned = true;
     this.screenReplaced();
   }
 
   async closeApp(app: string | undefined, signal: AbortSignal): Promise<void> {
     const target = app ?? this.pinnedApp;
-    if (target === undefined) throw invalidState('closeApp needs an app: pass one, or pin one with the target\'s app.bundleId');
+    if (target === undefined) throw invalidState('closeApp needs an app: pass one, or pin one with app.bundleId');
     await this.command(`close ${target}`, (client, device) => client.killApp(device, target, signal), signal);
-    this.screenReplaced();
+    this.appClosed(target);
   }
 
   async installApp(appPath: string | undefined, options: { app?: string | undefined; reinstall?: boolean | undefined }, signal: AbortSignal): Promise<{ app: string; bundleId?: string }> {
     const build = appPath ?? this.app.appPath;
-    if (build === undefined) throw invalidState("installApp needs a build: pass a path, or name one with the target's app.appPath");
+    if (build === undefined) throw invalidState("installApp needs a build: pass a path, or name one with app.appPath");
     const resolved = path.resolve(this.projectRoot, build);
     const engineBuild = appPath === undefined || (this.app.appPath !== undefined && resolved === path.resolve(this.projectRoot, this.app.appPath));
     const app = options.app ?? (engineBuild ? this.app.bundleId : undefined);
     if (options.reinstall === true && app === undefined) {
-      throw invalidState("reinstall needs an app: pass `app`, or pin one with the target's app.bundleId");
+      throw invalidState("reinstall needs an app: pass `app`, or pin one with app.bundleId");
     }
     const result = await this.command(`install ${resolved}`, async (client, device) => {
       if (options.reinstall === true && app !== undefined) await client.uninstallApp(device, app, signal).catch(() => undefined);
@@ -990,7 +969,7 @@ export class MobaiSurface {
     }, signal);
     const identity = result?.bundleId ?? app;
     if (identity === undefined) {
-      throw new EngineError('ENGINE_FAILURE', `installed ${resolved}, but MobAI reported no bundle id for it; name the app with the target's \`app.bundleId\` or installApp's \`app\` option`, {
+      throw new EngineError('ENGINE_FAILURE', `installed ${resolved}, but MobAI reported no bundle id for it; name the app with \`app.bundleId\` or installApp's \`app\` option`, {
         retryable: false,
       });
     }
@@ -998,29 +977,27 @@ export class MobaiSurface {
     return { app: identity, ...(result?.bundleId === undefined ? {} : { bundleId: result.bundleId }) };
   }
 
+  /** Opens a link, in the pinned app launched fresh first when this handle has not launched it yet. */
   async openLink(url: string, signal: AbortSignal): Promise<void> {
+    if (!this.appOpen && this.pinnedApp !== undefined) await this.openApp(this.pinnedApp, { relaunch: true }, signal);
     await this.command('open link', (client, device) => client.openUrl(device, url, signal), signal);
+    this.appOpen = true;
     this.screenReplaced();
   }
 
   // --- artifacts ---
 
-  async screenshot(label: string | undefined, operation: OperationContext): Promise<string> {
-    const attempt = this.attempt;
-    if (attempt === undefined) throw invalidState('screenshot outside an attempt');
+  async screenshot(options: EngineScreenshotOptions, operation: EngineCall): Promise<Blob> {
+    this.requireApp();
+    if (options.fullPage === true || options.clip !== undefined) throw unsupported('a device screenshot captures the whole screen: it takes no fullPage or clip');
     const projected = this.project(await this.snapshot(operation.signal));
     const shot = await this.command('screenshot', (client, device) => client.screenshot(device, operation.signal), operation.signal);
-    const masked = redactSecure(shot.data, shot.format, projected, projected.viewport.width > 0 ? projected.viewport : this.knownViewport);
+    if (shot.format !== 'png') throw unsupported('e2e takes PNG screenshots, and this device sent a JPEG');
+    const masked = redactSecure(shot.data, projected, projected.viewport.width > 0 ? projected.viewport : this.knownViewport);
     if (masked === undefined) {
       throw new EngineError('ENGINE_FAILURE', 'a secure field on screen could not be masked; screenshot withheld', { retryable: false });
     }
-    attempt.screenshots += 1;
-    const extension = shot.format === 'jpeg' ? 'jpg' : 'png';
-    const name = `${String(attempt.screenshots).padStart(3, '0')}-${sanitizeFilename(label ?? 'screenshot')}.${extension}`;
-    const relative = path.join('screenshots', name);
-    mkdirSync(path.join(attempt.artifactsDir, 'screenshots'), { recursive: true });
-    writeFileSync(path.join(attempt.artifactsDir, relative), masked.data);
-    return relative;
+    return new Blob([masked.data.slice()], { type: 'image/png' });
   }
 
   private async capturePixels(signal: AbortSignal, projected: ProjectedSnapshot, viewport: ViewportSize): Promise<{ pixels: ObservationPixels; masked: number } | undefined> {
@@ -1031,51 +1008,44 @@ export class MobaiSurface {
       return undefined;
     }
     if (shot.format !== 'png') return undefined;
-    const redacted = redactSecure(shot.data, shot.format, projected, viewport);
+    const redacted = redactSecure(shot.data, projected, viewport);
     if (redacted === undefined) return undefined;
     const size = readPngSize(redacted.data);
     if (size === undefined) return undefined;
     const scale = viewport.width > 0 ? size.width / viewport.width : 1;
-    return { pixels: { data: redacted.data, mediaType: 'image/png', width: size.width, height: size.height, scale }, masked: redacted.masked };
+    return { pixels: { data: redacted.data, mediaType: 'image/png', scale }, masked: redacted.masked };
   }
 
-  async startVideo(operation: OperationContext): Promise<void> {
-    const attempt = this.attempt;
-    if (attempt === undefined) throw invalidState('startVideo outside an attempt');
-    if (attempt.video !== undefined) throw invalidState('a video is already recording');
-    const outBase = path.join(attempt.artifactsDir, 'video', 'video');
-    mkdirSync(path.dirname(outBase), { recursive: true });
-    attempt.video = { outBase, startedAt: new Date().toISOString() };
+  async startVideo(operation: EngineCall): Promise<void> {
+    if (this.recording !== undefined) throw invalidState('a video is already recording');
+    this.recordingDir ??= mkdtemp(path.join(tmpdir(), 'mobai-e2e-'));
+    this.recordings += 1;
+    const recording: Recording = { outBase: path.join(await this.recordingDir, `video-${this.recordings}`), startedAt: new Date().toISOString() };
+    this.recording = recording;
     try {
-      await this.command('start recording', (client, device) => client.startRecording(device, outBase, operation.signal), operation.signal);
+      await this.command('start recording', (client, device) => client.startRecording(device, recording.outBase, operation.signal), operation.signal);
     } catch (cause) {
-      attempt.video = undefined;
+      this.recording = undefined;
       // A device with no recorder costs the attempt its video, never the step.
       if (cause instanceof EngineError && cause.code === 'UNSUPPORTED_CAPABILITY') return;
       throw cause;
     }
-    attempt.video.startedAt = new Date().toISOString();
+    recording.startedAt = new Date().toISOString();
   }
 
-  async stopVideo(operation: OperationContext): Promise<readonly VideoSegment[]> {
-    const attempt = this.attempt;
-    if (attempt === undefined) throw invalidState('stopVideo outside an attempt');
-    const video = attempt.video;
-    if (video === undefined) return [];
+  async stopVideo(operation: EngineCall): Promise<readonly VideoSegment[]> {
+    const { recording } = this;
+    if (recording === undefined) return [];
     const result = await this.command('stop recording', (client, device) => client.stopRecording(device, operation.signal), operation.signal);
-    attempt.video = undefined;
-    const segments: VideoSegment[] = [];
-    // mp4 from simulators and Android; MJPEG from a physical iPhone, which the
-    // MobAI dashboard plays as well.
-    const parts = result.parts.filter((part) => (part.format === 'mp4' || part.format === 'mjpeg') && existsSync(part.path));
-    parts.forEach((part, position) => {
-      const name = parts.length === 1 ? 'video' : `video-${String(position + 1)}`;
-      const relative = path.join('video', `${name}.${part.format}`);
-      const absolute = path.join(attempt.artifactsDir, relative);
-      if (part.path !== absolute) renameSync(part.path, absolute);
-      segments.push({ path: relative, startedAt: video.startedAt });
-    });
-    return segments;
+    this.recording = undefined;
+    const written = result.parts.filter((part) => existsSync(part.path));
+    // e2e keeps mp4 and webm; a physical iPhone records MJPEG, which it would file as webm.
+    const skipped = written.filter((part) => part.format !== 'mp4');
+    if (skipped.length > 0) {
+      this.launch.onEvent?.({ type: 'notice', message: `${this.binding.name} recorded ${skipped.map((part) => part.format).join(', ')}, which e2e does not keep; the test has no video` });
+    }
+    const playable = written.filter((part) => part.format === 'mp4');
+    return Promise.all(playable.map(async (part) => ({ data: await openAsBlob(part.path, { type: 'video/mp4' }), startedAt: recording.startedAt })));
   }
 }
 
@@ -1091,13 +1061,12 @@ function outOfView(rect: Rect, container: Rect): ScrollDirection | undefined {
 /**
  * Paints every secure node's bounds black on a screenshot of the same
  * screen. Undefined when a secure node has no bounds or the image cannot be
- * edited (a JPEG), so the caller withholds it rather than ship an image it
+ * edited, so the caller withholds it rather than ship an image it
  * could not prove redacted.
  */
-function redactSecure(data: Uint8Array, format: 'png' | 'jpeg', projected: ProjectedSnapshot, viewport: ViewportSize | undefined): { data: Uint8Array; masked: number } | undefined {
+function redactSecure(data: Uint8Array, projected: ProjectedSnapshot, viewport: ViewportSize | undefined): { data: Uint8Array; masked: number } | undefined {
   const secure = projected.index.filter((entry) => entry.node.states?.secure === true);
   if (secure.length === 0) return { data, masked: 0 };
-  if (format !== 'png') return undefined;
   const size = readPngSize(data);
   if (size === undefined) return undefined;
   const scale = viewport !== undefined && viewport.width > 0 ? size.width / viewport.width : 1;

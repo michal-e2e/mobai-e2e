@@ -1,4 +1,4 @@
-/** `device.collectList`: which list to scroll, and the rows it read. */
+/** `context.collectList`: which list to scroll, and the rows it read. */
 
 import type { CollectedElement, HostElement, Rect } from './client.ts';
 
